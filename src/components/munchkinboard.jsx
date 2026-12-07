@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   PHASES,
   finishCharity,
@@ -26,6 +26,9 @@ import {
   handLimitFor,
   isInCombat,
 } from "../engine/gameEngine.js";
+import Sprite from "../sprites/Sprite.jsx";
+import { CardArt, PlayerAvatar } from "../sprites/SpriteViews.jsx";
+import { getCardArt, monsterTier } from "../sprites/registry.js";
 
 function cardColor(card) {
   if (!card) return "#777";
@@ -39,13 +42,13 @@ function cardColor(card) {
   return "#777";
 }
 
-function Card({ card, onClick, selected = false, hidden = false, dimmed = false, badge = null }) {
+function Card({ card, onClick, selected = false, hidden = false, dimmed = false, badge = null, artSize = 56 }) {
   const color = cardColor(card);
   return (
     <button
       onClick={() => onClick?.(card)}
       style={{
-        width: 112,
+        width: Math.max(112, artSize + 34),
         minHeight: 150,
         borderRadius: 10,
         border: `2px solid ${selected ? "#46c37b" : color}`,
@@ -68,10 +71,16 @@ function Card({ card, onClick, selected = false, hidden = false, dimmed = false,
         }}>{badge}</div>
       )}
       {hidden ? (
-        <div style={{ height: 130, display: "grid", placeItems: "center", color: "#555", fontSize: 32 }}>?</div>
+        <div style={{ height: 130, display: "grid", placeItems: "center" }}>
+          <CardArt card={card} hidden framed={false} size={72} />
+        </div>
       ) : (
         <>
-          <div style={{ color, fontSize: 10, letterSpacing: 1, textTransform: "uppercase", marginBottom: 8 }}>{card.type}</div>
+          <div style={{ color, fontSize: 10, letterSpacing: 1, textTransform: "uppercase", marginBottom: 6, display: "flex", justifyContent: "space-between" }}>
+            <span>{card.type}</span>
+            {card.type === "monster" && <span style={{ color: monsterTier(card.level).color }}>Lv {card.level}</span>}
+          </div>
+          <CardArt card={card} size={artSize} />
           <strong style={{ display: "block", fontSize: 15, lineHeight: 1.15 }}>{card.name}</strong>
           <div style={{ marginTop: 10, fontSize: 12, color: "#c8aa84", lineHeight: 1.35 }}>
             {card.type === "monster" && <>Level {card.level}<br />Treasures {card.treasures}</>}
@@ -92,7 +101,7 @@ function Card({ card, onClick, selected = false, hidden = false, dimmed = false,
   );
 }
 
-function PlayerBox({ player, active }) {
+function PlayerBox({ player, active, seatIndex }) {
   return (
     <div style={{
       background: active ? "#1f170d" : "#12100e",
@@ -100,11 +109,14 @@ function PlayerBox({ player, active }) {
       borderRadius: 12,
       padding: 12,
     }}>
-      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-        <strong>{player.name}{player.dead ? " 💀" : ""}</strong>
-        <span style={{ color: player.dead ? "#e74c3c" : active ? "#d4a017" : "#8b7a64" }}>
-          {player.dead ? "dead, returns next turn" : active ? "current turn" : "waiting"}
-        </span>
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <PlayerAvatar player={player} seatIndex={seatIndex} size={40} active={active} />
+        <div style={{ flex: 1, display: "flex", justifyContent: "space-between", gap: 8 }}>
+          <strong>{player.name}{player.dead ? " 💀" : ""}</strong>
+          <span style={{ color: player.dead ? "#e74c3c" : active ? "#d4a017" : "#8b7a64" }}>
+            {player.dead ? "dead, returns next turn" : active ? "current turn" : "waiting"}
+          </span>
+        </div>
       </div>
       <div style={{ display: "flex", gap: 10, marginTop: 10, fontSize: 13, color: "#c8aa84", flexWrap: "wrap" }}>
         <span>Level: <b style={{ color: "#fff" }}>{player.level}</b></span>
@@ -117,6 +129,11 @@ function PlayerBox({ player, active }) {
       </div>
     </div>
   );
+}
+
+function ItemIcon({ card }) {
+  const art = getCardArt(card);
+  return <Sprite layers={art.layers} palette={art.palette} src={art.src} size={20} title={card.name} />;
 }
 
 function Equipment({ player }) {
@@ -153,7 +170,10 @@ function Equipment({ player }) {
           borderBottom: "1px solid #2b241c", padding: "6px 0", fontSize: 13,
         }}>
           <span style={{ color: "#8b7a64" }}>{label}</span>
-          <span style={{ color: item ? "#f5e6c8" : "#444" }}>{showItem(item)}</span>
+          <span style={{ color: item ? "#f5e6c8" : "#444", display: "flex", alignItems: "center", gap: 6 }}>
+            {item && <ItemIcon card={item} />}
+            {showItem(item)}
+          </span>
         </div>
       ))}
 
@@ -162,7 +182,7 @@ function Equipment({ player }) {
         {otherItems.length > 0 ? (
           otherItems.map((item) => (
             <div key={item.instanceId} style={{ display: "flex", justifyContent: "space-between", padding: "3px 0" }}>
-              <span>{item.name}</span>
+              <span style={{ display: "flex", alignItems: "center", gap: 6 }}><ItemIcon card={item} />{item.name}</span>
               <span style={{ color: "#f1c40f" }}>+{item.bonus || 0}</span>
             </div>
           ))
@@ -311,6 +331,10 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu, online = null }
   const update = (next) => (online ? online.notify(next.log[0]) : setGame(next));
   // Run an action: on the server when online, otherwise through the local engine call.
   const act = (type, args, runLocal) => (online ? online.send({ type, ...args }) : setGame(runLocal()));
+
+  // Seat colour comes from the player id so it stays put when turn order re-sorts players.
+  const seatIds = useMemo(() => game.players.map((p) => p.id).sort(), [game.players]);
+  const seatOf = (playerId) => Math.max(0, seatIds.indexOf(playerId));
 
   function handleCardClick(clicked) {
     // Curses always open the target selector (even for your own player)
@@ -607,7 +631,7 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu, online = null }
             <h3 style={headingStyle}>Players</h3>
             <div style={{ display: "grid", gap: 8 }}>
               {game.players.map(player => (
-                <PlayerBox key={player.id} player={player} active={player.id === game.activePlayerId} />
+                <PlayerBox key={player.id} player={player} seatIndex={seatOf(player.id)} active={player.id === game.activePlayerId} />
               ))}
             </div>
           </div>
@@ -629,7 +653,9 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu, online = null }
             <div style={{ ...panelStyle, borderColor: "#b13a2f" }}>
               <h3 style={headingStyle}>Combat</h3>
               <div style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap" }}>
-                <Card card={game.combat.monster} />
+                <PlayerAvatar player={activePlayer} seatIndex={seatOf(activePlayer.id)} size={96} active />
+                <div style={{ fontSize: 28, color: "#b13a2f", fontWeight: "bold" }}>VS</div>
+                <Card card={game.combat.monster} artSize={96} />
                 <div style={{ fontSize: 18 }}>
                   <div>Your strength: <b style={{ color: combatNumbers.player > combatNumbers.monster ? "#46c37b" : "#e74c3c" }}>{combatNumbers.player}</b></div>
                   <div>Monster strength: <b>{combatNumbers.monster}</b></div>
