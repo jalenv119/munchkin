@@ -201,6 +201,9 @@ const treasureCards = [
   { id: "t-lv14", deck: "treasure", type: "levelup", name: "Go Up a Level", effect: "Gain 1 level. Cannot reach Level 10 this way." },
 ];
  
+/** Every card definition, used by the sprite gallery. */
+export const ALL_CARDS = [...doorCards, ...treasureCards];
+
 function shuffle(cards) {
   const copy = cards.map((card, index) => ({
     ...card,
