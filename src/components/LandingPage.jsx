@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { createBotGame, createLocalGame } from "../engine/gameEngine.js";
 
-export default function LandingPage({ onStart }) {
+export default function LandingPage({ onStart, onPlayOnline }) {
   const [botCount, setBotCount] = useState(3);
   const [lastSetup, setLastSetup] = useState(null);
 
@@ -42,8 +42,8 @@ export default function LandingPage({ onStart }) {
             <button onClick={() => onStart(createLocalGame())} style={buttonStyle("#3a2f25", "#a08060")}>
               Solo Test Board
             </button>
-            <button disabled style={{ ...buttonStyle("#25211c", "#5a4a35"), cursor: "not-allowed", opacity: 0.7 }}>
-              Multiplayer Coming Later
+            <button onClick={onPlayOnline} style={buttonStyle("#d4a017", "#f5e6c8")}>
+              Play Online with Friends
             </button>
           </div>
         </section>

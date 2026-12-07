@@ -1,18 +1,15 @@
 import { useState } from "react";
 import LandingPage from "./components/LandingPage.jsx";
 import MunchkinBoard from "./components/munchkinboard.jsx";
-import SpriteGallery from "./components/SpriteGallery.jsx";
+import OnlineLobby from "./components/OnlineLobby.jsx";
 
-const showGallery = new URLSearchParams(window.location.search).has("sprites");
+const hasSavedOnlineSession = () => !!localStorage.getItem("munchkin-online-session");
 
 export default function App() {
   const [gameSetup, setGameSetup] = useState(null);
+  const [online, setOnline] = useState(hasSavedOnlineSession);
 
-  if (showGallery) return <SpriteGallery />;
-
-  if (!gameSetup) {
-    return <LandingPage onStart={setGameSetup} />;
-  }
-
+  if (online) return <OnlineLobby onBackToMenu={() => setOnline(false)} />;
+  if (!gameSetup) return <LandingPage onStart={setGameSetup} onPlayOnline={() => setOnline(true)} />;
   return <MunchkinBoard gameSetup={gameSetup} onBackToMenu={() => setGameSetup(null)} />;
 }
