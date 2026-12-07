@@ -38,19 +38,24 @@ test("create, join, start, roll order, hidden hands, resume", async () => {
   assert.ok(ann.hand.every(c => c.hidden && !c.name), "opponent hand must be hidden");
   assert.equal(typeof g.doorDeck.count, "number");
 
-  for (let i = 0; i < 30 && latest(a).game.phase === "Roll For Order"; i++) {
-    const waiting = latest(a).game.tieBreakGroups.flat();
-    for (const [c, id] of [[a, "p1"], [b, "p2"]]) {
-      if (!waiting.length || waiting.includes(id)) await call(c, "game:action", { type: "rollForOrder" });
-    }
+  await call(a, "game:action", { type: "rollForOrder" });
+  await call(b, "game:action", { type: "rollForOrder" });
+  for (let i = 0; i < 30 && latest(a).game.tieBreakGroups.length; i++) {
+    await call(a, "game:action", { type: "rerollTieBreak" });
     await settle();
   }
+  await settle();
   const ordered = latest(a).game;
   assert.equal(ordered.phase, "Kick Open The Door");
   const first = ordered.activePlayerId;
   const [active, idle] = first === "p1" ? [a, b] : [b, a];
-  assert.equal((await call(idle, "game:action", { type: "kickOpenDoor" })).error, "It's not your turn.");
-  assert.ok((await call(active, "game:action", { type: "kickOpenDoor" })).ok);
+  const before = latest(a).game.doorDeck.count;
+  await call(idle, "game:action", { type: "kickOpenDoor" });
+  await settle();
+  assert.equal(latest(a).game.doorDeck.count, before, "out-of-turn kick must do nothing");
+  await call(active, "game:action", { type: "kickOpenDoor" });
+  await settle();
+  assert.notEqual(latest(a).game.phase, "Kick Open The Door");
 
   // Bo drops and comes back with the token.
   b.close();
