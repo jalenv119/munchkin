@@ -4,17 +4,27 @@ import {
   finishCharity,
   getCombatBonus,
   getCombatStrength,
+  getCombatTotals,
   kickOpenDoor,
   lookForTrouble,
   lootRoom,
   resolveCombat,
+  chooseRunAway,
   initiateRunAway,
-  useCard,
+  playCard,
   confirmEquipReplace,
   cancelEquip,
   discardCard,
   giveToCharity,
+  canGiveCharity,
   sellItems,
+  playerRollForOrder,
+  resolveTieBreak,
+  skipBotTurn,
+  currentLooterId,
+  lootBodyTake,
+  handLimitFor,
+  isInCombat,
 } from "../engine/gameEngine.js";
 import Sprite from "../sprites/Sprite.jsx";
 import { CardArt, PlayerAvatar } from "../sprites/SpriteViews.jsx";
@@ -102,8 +112,10 @@ function PlayerBox({ player, active, seatIndex }) {
       <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
         <PlayerAvatar player={player} seatIndex={seatIndex} size={40} active={active} />
         <div style={{ flex: 1, display: "flex", justifyContent: "space-between", gap: 8 }}>
-          <strong>{player.name}</strong>
-          <span style={{ color: active ? "#d4a017" : "#8b7a64" }}>{active ? "current turn" : "waiting"}</span>
+          <strong>{player.name}{player.dead ? " 💀" : ""}</strong>
+          <span style={{ color: player.dead ? "#e74c3c" : active ? "#d4a017" : "#8b7a64" }}>
+            {player.dead ? "dead, returns next turn" : active ? "current turn" : "waiting"}
+          </span>
         </div>
       </div>
       <div style={{ display: "flex", gap: 10, marginTop: 10, fontSize: 13, color: "#c8aa84", flexWrap: "wrap" }}>
@@ -284,20 +296,27 @@ const modalBox = {
   borderRadius: 16, padding: 24, maxWidth: 420, width: "90%",
 };
 
-export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
-  const [game, setGame] = useState(gameSetup);
+// online: { game, send(action), notify(text) } when playing on the server; actions go there instead of running locally.
+export default function MunchkinBoard({ gameSetup, onBackToMenu, online = null }) {
+  const [localGame, setGame] = useState(gameSetup);
+  const game = online?.game ?? localGame;
   const [selectedMonsterId, setSelectedMonsterId] = useState(null);
   const [pendingCurse, setPendingCurse] = useState(null); // curse card awaiting target selection
   const [sellMode, setSellMode] = useState(false);
   const [selectedSellIds, setSelectedSellIds] = useState([]);
+  const [hideWinner, setHideWinner] = useState(false);
 
-  const activePlayer = game.players.find((p) => p.id === game.activePlayerId) || game.players[0];
+  const activePlayer = game.players.find((p) => p.id === game.activePlayerId) || null;
   const me = game.players.find((p) => p.isMe) || game.players[0];
-  const isMyTurn = activePlayer?.isMe;
+  const isMyTurn = game.activePlayerId === me.id;
 
-  const handLimit = me.race?.name === "Gnome" ? 6 : 5;
+  const handLimit = handLimitFor(me);
   const overHandLimit = me.hand.length > handLimit;
-  const inCombat = game.phase === PHASES.COMBAT || game.phase === "Run Away";
+  const inCombat = isInCombat(game);
+  const looterId = currentLooterId(game);
+  const winner = game.winner ? game.players.find(p => p.id === game.winner) : null;
+  const canSkipBot = Boolean(activePlayer?.isBot) && !winner && !inCombat &&
+    game.phase !== PHASES.LOOT_BODY && game.phase !== PHASES.ROLL_FOR_ORDER;
 
   // Gold calculation for sell mode
   const sellSelectedCards = selectedSellIds
@@ -306,32 +325,16 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
   const sellTotalGold = sellSelectedCards.reduce((sum, c) => sum + (c.value || 0), 0);
   const sellLevelsGained = Math.floor(sellTotalGold / 1000);
 
-  const combatNumbers = useMemo(() => {
-    if (!game.combat) return null;
-    const oneShotBonus = game.combat.oneShots.reduce((sum, c) => sum + (c.bonus || 0), 0);
-    return {
-      player: getCombatStrength(activePlayer) + oneShotBonus,
-      monster: game.combat.monster.level,
-      oneShotBonus,
-    };
-  }, [game, activePlayer]);
+  const combatNumbers = getCombatTotals(game);
 
-  const update = (next) => setGame(next);
+  // Local-only notices (e.g. "select a monster first"); online they show as a toast instead.
+  const update = (next) => (online ? online.notify(next.log[0]) : setGame(next));
+  // Run an action: on the server when online, otherwise through the local engine call.
+  const act = (type, args, runLocal) => (online ? online.send({ type, ...args }) : setGame(runLocal()));
 
   // Seat colour comes from the player id so it stays put when turn order re-sorts players.
   const seatIds = useMemo(() => game.players.map((p) => p.id).sort(), [game.players]);
   const seatOf = (playerId) => Math.max(0, seatIds.indexOf(playerId));
-
-  function botAutoTurn() {
-    const nextIndex = game.turnOrder.findIndex((entry) => entry.playerId === game.activePlayerId);
-    const nextEntry = game.turnOrder[(nextIndex + 1) % game.turnOrder.length] || game.turnOrder[0];
-    setGame({
-      ...game,
-      activePlayerId: nextEntry.playerId,
-      phase: PHASES.KICK_OPEN_DOOR,
-      log: [`${activePlayer.name}'s bot turn was skipped.`, ...game.log],
-    });
-  }
 
   function handleCardClick(clicked) {
     // Curses always open the target selector (even for your own player)
@@ -362,31 +365,47 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
       return;
     }
 
-    update(useCard(game, clicked.instanceId));
+    act("playCard", { cardInstanceId: clicked.instanceId }, () => playCard(game, me.id, clicked.instanceId));
   }
 
-  const canSell = isMyTurn && !inCombat;
+  const canSell = isMyTurn && !inCombat && !winner && game.phase !== PHASES.LOOT_BODY;
   const itemsInHand = me.hand.filter(c => c.type === "item");
 
   return (
     <div style={{ minHeight: "100vh", background: "radial-gradient(circle at top, #241405 0%, #090706 65%)", color: "#f5e6c8", padding: 18, fontFamily: "Georgia, serif" }}>
 
       {/* ─── MODALS ─── */}
-      {game.pendingEquip && (
+      {winner && !hideWinner && (
+        <div style={modalOverlay}>
+          <div style={{ ...modalBox, textAlign: "center", borderColor: "#d4a017" }}>
+            <div style={{ fontSize: 48 }}>🏆</div>
+            <h2 style={{ color: "#d4a017", margin: "8px 0" }}>{winner.isMe ? "You win!" : `${winner.name} wins!`}</h2>
+            <p style={{ color: "#c8aa84" }}>{winner.name} reached Level 10 by defeating a monster.</p>
+            <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
+              <button style={buttonStyle} onClick={onBackToMenu}>Main Menu</button>
+              <button style={{ ...buttonStyle, borderColor: "#555", color: "#aaa" }} onClick={() => setHideWinner(true)}>
+                View Board
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {game.pendingEquip && game.pendingEquip.playerId === me.id && (
         <EquipReplaceModal
           pendingEquip={game.pendingEquip}
           player={me}
-          onReplace={slot => update(confirmEquipReplace(game, slot))}
-          onCancel={() => update(cancelEquip(game))}
+          onReplace={slot => act("confirmEquipReplace", { slot }, () => confirmEquipReplace(game, me.id, slot))}
+          onCancel={() => act("cancelEquip", {}, () => cancelEquip(game, me.id))}
         />
       )}
 
       {pendingCurse && (
         <CurseTargetModal
           curseCard={pendingCurse}
-          players={game.players}
+          players={game.players.filter(p => !p.dead && !p.eliminated)}
           onTarget={targetId => {
-            update(useCard(game, pendingCurse.instanceId, targetId));
+            act("playCard", { cardInstanceId: pendingCurse.instanceId, targetPlayerId: targetId }, () => playCard(game, me.id, pendingCurse.instanceId, targetId));
             setPendingCurse(null);
           }}
           onCancel={() => setPendingCurse(null)}
@@ -404,50 +423,40 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
         <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
           <div>
             <div style={{ color: "#8b7a64", fontSize: 12, textTransform: "uppercase", letterSpacing: 1 }}>Current Phase</div>
-            {game.phase === PHASES.ROLL_FOR_ORDER && (
-              <button style={buttonStyle} onClick={() => {
-                const orderedPlayers = [...game.players]
-                  .map(player => ({ ...player, roll: player.isMe ? 6 : Math.floor(Math.random() * 6) + 1 }))
-                  .sort((a, b) => b.roll - a.roll);
-                const turnOrder = orderedPlayers.map(p => ({ playerId: p.id, name: p.name, roll: p.roll }));
-                update({
-                  ...game, players: orderedPlayers, turnOrder,
-                  activePlayerId: turnOrder[0].playerId, phase: PHASES.KICK_OPEN_DOOR,
-                  setupRolls: Object.fromEntries(orderedPlayers.map(p => [p.id, p.roll])),
-                  log: [`Turn order rolled. ${turnOrder[0].name} goes first.`, ...game.log],
-                });
-              }}>Roll For Turn Order</button>
-            )}
-            <div style={{ fontSize: 22, color: "#fff" }}>{game.phase}</div>
-            <div style={{ color: "#c8aa84", fontSize: 13 }}>Active: <b>{activePlayer.name}</b></div>
+            <div style={{ fontSize: 22, color: "#fff" }}>{winner ? `Game Over — ${winner.name} wins!` : game.phase}</div>
+            <div style={{ color: "#c8aa84", fontSize: 13 }}>Active: <b>{activePlayer?.name ?? "—"}</b></div>
           </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {!winner && <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {game.phase === PHASES.ROLL_FOR_ORDER && game.tieBreakGroups.length > 0 && (!online || game.tieBreakGroups.flat().includes(me.id)) && (
+              <button style={buttonStyle} onClick={() => act("rerollTieBreak", {}, () => resolveTieBreak(game, me.id))}>Re-roll Tie-Break</button>
+            )}
+            {game.phase === PHASES.ROLL_FOR_ORDER && game.tieBreakGroups.length === 0 && !game.orderRolls[me.id] && (
+              <button style={buttonStyle} onClick={() => act("rollForOrder", {}, () => playerRollForOrder(game, me.id))}>Roll For Turn Order</button>
+            )}
             {game.phase === PHASES.KICK_OPEN_DOOR && isMyTurn && (
-              <button style={buttonStyle} onClick={() => update(kickOpenDoor(game))}>Kick Open The Door</button>
+              <button style={buttonStyle} onClick={() => act("kickOpenDoor", {}, () => kickOpenDoor(game, me.id))}>Kick Open The Door</button>
             )}
             {game.phase === PHASES.COMBAT && isMyTurn && (
-              <button style={buttonStyle} onClick={() => update(resolveCombat(game))}>Resolve Combat</button>
+              <button style={buttonStyle} onClick={() => act("resolveCombat", {}, () => resolveCombat(game, me.id))}>Resolve Combat</button>
             )}
             {game.phase === PHASES.COMBAT && isMyTurn && (
-              <button style={buttonStyle} onClick={() => update({ ...game, phase: "Run Away", log: ["You chose to run away!", ...game.log] })}>
-                Run Away
-              </button>
+              <button style={buttonStyle} onClick={() => act("chooseRunAway", {}, () => chooseRunAway(game, me.id))}>Run Away</button>
             )}
-            {game.phase === "Run Away" && isMyTurn && (
-              <button style={buttonStyle} onClick={() => update(initiateRunAway(game))}>Roll To Run Away!</button>
+            {game.phase === PHASES.RUN_AWAY && isMyTurn && (
+              <button style={buttonStyle} onClick={() => act("runAway", {}, () => initiateRunAway(game, me.id))}>Roll To Run Away!</button>
             )}
             {/* Loot Room / Look For Trouble: ONLY when phase is LOOK_OR_LOOT (never after combat) */}
             {game.phase === PHASES.LOOK_OR_LOOT && isMyTurn && !game.lastDoorWasMonster && (
               <>
-                <button style={buttonStyle} onClick={() => update(lootRoom(game))}>Loot The Room</button>
+                <button style={buttonStyle} onClick={() => act("lootRoom", {}, () => lootRoom(game, me.id))}>Loot The Room</button>
                 <button
                   style={{ ...buttonStyle, borderColor: selectedMonsterId ? "#46c37b" : "#8B4513" }}
                   onClick={() => {
                     if (!selectedMonsterId) {
                       update({ ...game, log: ["Select a monster card from your hand first.", ...game.log] });
                     } else {
-                      update(lookForTrouble(game, selectedMonsterId));
+                      act("lookForTrouble", { cardInstanceId: selectedMonsterId }, () => lookForTrouble(game, me.id, selectedMonsterId));
                       setSelectedMonsterId(null);
                     }
                   }}
@@ -459,16 +468,66 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
             {game.phase === PHASES.CHARITY && isMyTurn && (
               <button
                 style={{ ...buttonStyle, borderColor: overHandLimit ? "#e74c3c" : "#8B4513", opacity: overHandLimit ? 0.6 : 1 }}
-                onClick={() => update(finishCharity(game))}
+                onClick={() => act("endTurn", {}, () => finishCharity(game, me.id))}
                 title={overHandLimit ? `Discard ${me.hand.length - handLimit} card(s) first!` : ""}
               >
                 {overHandLimit ? `⚠ Discard First (${me.hand.length}/${handLimit})` : "Finish Charity / End Turn"}
               </button>
             )}
-            {!isMyTurn && <button style={buttonStyle} onClick={botAutoTurn}>Skip Bot Turn</button>}
-          </div>
+            {canSkipBot && !online && <button style={buttonStyle} onClick={() => update(skipBotTurn(game))}>Skip Bot Turn</button>}
+            {online && !isMyTurn && activePlayer && game.phase !== PHASES.LOOT_BODY && (
+              <span style={{ color: "#8b7a64", alignSelf: "center" }}>Waiting for {activePlayer.name}…</span>
+            )}
+          </div>}
         </div>
       </div>
+
+      {/* ─── ROLL FOR ORDER ─── */}
+      {game.phase === PHASES.ROLL_FOR_ORDER && (
+        <div style={{ ...panelStyle, marginBottom: 14 }}>
+          <h3 style={headingStyle}>Rolls For Turn Order</h3>
+          <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 14 }}>
+            {game.players.map(p => {
+              const rolls = game.orderRolls[p.id];
+              const tied = game.tieBreakGroups.some(g => g.includes(p.id));
+              return (
+                <span key={p.id} style={{ color: tied ? "#e67e22" : "#c8aa84" }}>
+                  {p.name}: <b style={{ color: "#fff" }}>{rolls ? rolls.join(" → ") : "…"}</b>{tied ? " (tied)" : ""}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ─── LOOT THE BODY ─── */}
+      {game.phase === PHASES.LOOT_BODY && game.lootBody && (
+        <div style={{ ...panelStyle, marginBottom: 14, borderColor: "#e74c3c" }}>
+          <h3 style={{ ...headingStyle, color: "#e74c3c" }}>
+            💀 Loot The Body — {game.players.find(p => p.id === game.lootBody.deadPlayerId)?.name}
+          </h3>
+          <p style={{ color: "#c8aa84", fontSize: 13, margin: "0 0 12px" }}>
+            {looterId === me.id
+              ? "Your pick! Take one card. Players pick from highest level to lowest; leftovers are discarded."
+              : `Waiting for ${game.players.find(p => p.id === looterId)?.name ?? "the next player"} to pick a card.`}
+          </p>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            {game.lootBody.cards.map(card => (
+              <Card
+                key={card.instanceId}
+                card={card}
+                onClick={looterId === me.id ? () => act("lootBodyTake", { cardInstanceId: card.instanceId }, () => lootBodyTake(game, me.id, card.instanceId)) : undefined}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {me.dead && (
+        <div style={{ ...panelStyle, marginBottom: 14, borderColor: "#e74c3c", color: "#e28a80" }}>
+          💀 You died. You'll come back at Level 1 with 4 Door + 4 Treasure cards at the start of your next turn.
+        </div>
+      )}
 
       {/* ─── CHARITY / HAND LIMIT SECTION ─── */}
       {game.phase === PHASES.CHARITY && isMyTurn && overHandLimit && (
@@ -478,7 +537,7 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
           </h3>
           <p style={{ color: "#c8aa84", fontSize: 13, margin: "0 0 12px" }}>
             Discard {me.hand.length - handLimit} card(s) or give them to the lowest-level player.
-            {game.players.filter(p => p.id !== me.id && !p.eliminated).length === 0 && " (No other players — must discard.)"}
+            {!canGiveCharity(game, me.id) && " (You're the lowest level, so excess cards must be discarded.)"}
           </p>
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
             {me.hand.map(card => (
@@ -486,12 +545,12 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
                 <Card card={card} />
                 <div style={{ display: "flex", gap: 4 }}>
                   <button style={{ ...buttonStyle, padding: "5px 8px", fontSize: 11, borderColor: "#e74c3c" }}
-                    onClick={() => update(discardCard(game, card.instanceId))}>
+                    onClick={() => act("discardCard", { cardInstanceId: card.instanceId }, () => discardCard(game, me.id, card.instanceId))}>
                     Discard
                   </button>
-                  {game.players.filter(p => p.id !== me.id && !p.eliminated).length > 0 && (
+                  {canGiveCharity(game, me.id) && (
                     <button style={{ ...buttonStyle, padding: "5px 8px", fontSize: 11, borderColor: "#16a085" }}
-                      onClick={() => update(giveToCharity(game, card.instanceId))}>
+                      onClick={() => act("giveToCharity", { cardInstanceId: card.instanceId }, () => giveToCharity(game, me.id, card.instanceId))}>
                       Give Away
                     </button>
                   )}
@@ -518,7 +577,7 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
                     style={{ ...buttonStyle, borderColor: sellLevelsGained > 0 ? "#f1c40f" : "#555", opacity: sellLevelsGained > 0 ? 1 : 0.5 }}
                     disabled={sellLevelsGained < 1}
                     onClick={() => {
-                      update(sellItems(game, selectedSellIds));
+                      act("sellItems", { cardInstanceIds: selectedSellIds }, () => sellItems(game, me.id, selectedSellIds));
                       setSellMode(false);
                       setSelectedSellIds([]);
                     }}
@@ -582,6 +641,7 @@ export default function MunchkinBoard({ gameSetup, onBackToMenu }) {
             {game.turnOrder.map((entry, index) => (
               <div key={entry.playerId} style={{ color: entry.playerId === game.activePlayerId ? "#d4a017" : "#c8aa84", margin: "6px 0" }}>
                 {index + 1}. {entry.name}{entry.roll ? ` rolled ${entry.roll}` : ""}
+                {entry.tieBreaks?.length ? ` (tie-break ${entry.tieBreaks.join(", ")})` : ""}
               </div>
             ))}
           </div>
