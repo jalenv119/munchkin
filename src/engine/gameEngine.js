@@ -3,6 +3,7 @@ export const PHASES = {
   ROLL_FOR_ORDER: "Roll For Order",
   KICK_OPEN_DOOR: "Kick Open The Door",
   COMBAT: "Combat",
+  RUN_AWAY: "Run Away",
   LOOT_BODY: "Loot The Body",
   LOOK_OR_LOOT: "Look For Trouble / Loot The Room",
   CHARITY: "Charity",
@@ -215,20 +216,25 @@ function shuffle(cards) {
   return copy;
 }
  
-export function makePlayer(id, name, isMe = false) {
+// ─── PLAYERS & DECKS ──────────────────────────────────────────────────────────
+export function makePlayer(id, name, isMe = false, isBot = false) {
   return {
-    id, name, isMe,
+    id, name, isMe, isBot,
     level: 1,
     race: null,
     classCard: null,
     hand: [],
     inPlay: [],
-    equipped: { headgear: null, armor: null, footgear: null, hand1: null, hand2: null, other: [] },
+    equipped: emptyEquipment(),
     dead: false,
     eliminated: false,
   };
 }
- 
+
+function emptyEquipment() {
+  return { headgear: null, armor: null, footgear: null, hand1: null, hand2: null, other: [] };
+}
+
 function draw(deck, discard = []) {
   if (deck.length > 0) return { card: deck[0], deck: deck.slice(1), discard };
   if (discard.length > 0) {
@@ -237,152 +243,203 @@ function draw(deck, discard = []) {
   }
   return { card: null, deck: [], discard: [] };
 }
- 
-function dealStartingHands(players, doorDeck, treasureDeck) {
-  const nextPlayers = players.map(p => ({ ...p, hand: [] }));
-  let dd = doorDeck, td = treasureDeck;
-  nextPlayers.forEach(player => {
-    for (let i = 0; i < 4; i++) {
-      const d = draw(dd); dd = d.deck; if (d.card) player.hand.push(d.card);
-      const t = draw(td); td = t.deck; if (t.card) player.hand.push(t.card);
-    }
-  });
-  return { players: nextPlayers, doorDeck: dd, treasureDeck: td };
+
+// Draws `count` cards from each deck (reshuffling discards when needed).
+function drawStartingCards(game, count = 4) {
+  let { doorDeck, doorDiscard, treasureDeck, treasureDiscard } = game;
+  const cards = [];
+  for (let i = 0; i < count; i++) {
+    const d = draw(doorDeck, doorDiscard); doorDeck = d.deck; doorDiscard = d.discard; if (d.card) cards.push(d.card);
+    const t = draw(treasureDeck, treasureDiscard); treasureDeck = t.deck; treasureDiscard = t.discard; if (t.card) cards.push(t.card);
+  }
+  return { game: { ...game, doorDeck, doorDiscard, treasureDeck, treasureDiscard }, cards };
 }
- 
-export function createBotGame(botCount = 3) {
-  const names = ["Bot 1", "Bot 2", "Bot 3", "Bot 4", "Bot 5"];
-  const players = [makePlayer("p1", "You", true)];
-  for (let i = 0; i < botCount; i++) players.push(makePlayer(`bot${i + 1}`, names[i]));
- 
-  let doorDeck = shuffle(doorCards);
-  let treasureDeck = shuffle(treasureCards);
-  const dealt = dealStartingHands(players, doorDeck, treasureDeck);
- 
-  // Bots roll immediately; player hasn't rolled yet
-  const setupRolls = {};
-  dealt.players.filter(p => !p.isMe).forEach(p => { setupRolls[p.id] = rollDie(); });
- 
+
+function dealStartingHands(game) {
+  let next = game;
+  for (const player of game.players) {
+    const dealt = drawStartingCards(next);
+    next = updatePlayer(dealt.game, player.id, p => ({ ...p, hand: dealt.cards }));
+  }
+  return next;
+}
+
+function baseGame(mode, players) {
   return {
-    mode: "bots",
-    players: dealt.players,
-    setupRolls,
+    mode,
+    players,
+    setupRolls: {},     // first roll per player (for display)
+    orderRolls: {},     // playerId -> [first roll, tie-break roll, ...]
     tieBreakGroups: [],
     turnOrder: [],
     activePlayerId: null,
     phase: PHASES.ROLL_FOR_ORDER,
-    doorDeck: dealt.doorDeck, treasureDeck: dealt.treasureDeck,
+    doorDeck: shuffle(doorCards), treasureDeck: shuffle(treasureCards),
     doorDiscard: [], treasureDiscard: [],
     tableCards: [], combat: null, winner: null, lootBody: null,
-    log: [
-      "Game started! Each player draws 4 Door + 4 Treasure cards.",
-      "Click 'Roll for Turn Order' to roll the die!",
-    ],
+    log: [],
     lastDoorWasMonster: false,
-    pendingCurseTarget: null,
     pendingEquip: null,
   };
 }
- 
-export function createLocalGame() {
+
+export function createBotGame(botCount = 3) {
+  const names = ["Bot 1", "Bot 2", "Bot 3", "Bot 4", "Bot 5"];
   const players = [makePlayer("p1", "You", true)];
-  let doorDeck = shuffle(doorCards);
-  let treasureDeck = shuffle(treasureCards);
-  const dealt = dealStartingHands(players, doorDeck, treasureDeck);
-  return {
-    mode: "local", players: dealt.players, setupRolls: { p1: 1 },
-    tieBreakGroups: [], turnOrder: [{ playerId: "p1", name: "You", roll: 1 }],
-    activePlayerId: "p1", phase: PHASES.KICK_OPEN_DOOR,
-    doorDeck: dealt.doorDeck, treasureDeck: dealt.treasureDeck,
-    doorDiscard: [], treasureDiscard: [],
-    tableCards: [], combat: null, winner: null, lootBody: null,
-    log: ["Solo game started! Equip items before kicking the door."],
-    lastDoorWasMonster: false, pendingCurseTarget: null, pendingEquip: null,
-  };
-}
- 
-// ─── ROLL FOR ORDER ───────────────────────────────────────────────────────────
-export function playerRollForOrder(game) {
-  if (game.phase !== PHASES.ROLL_FOR_ORDER) return game;
-  const myRoll = rollDie();
-  const newRolls = { ...game.setupRolls, p1: myRoll };
-  return resolveOrderRolls(game, newRolls, `You rolled ${myRoll}!`);
-}
- 
-function resolveOrderRolls(game, newRolls, prefix = "") {
-  const entries = game.players.map(p => ({ playerId: p.id, name: p.name, roll: newRolls[p.id] ?? 0 }));
-  // Find ties
-  const rollCounts = {};
-  entries.forEach(e => { rollCounts[e.roll] = (rollCounts[e.roll] || 0) + 1; });
-  const tiedValues = Object.keys(rollCounts).filter(v => rollCounts[v] > 1).map(Number);
- 
-  if (tiedValues.length > 0) {
-    const tieGroups = tiedValues.map(v => entries.filter(e => e.roll === v).map(e => e.playerId));
-    const tiedNames = tieGroups.flat().map(pid => game.players.find(p => p.id === pid)?.name).join(", ");
-    return {
-      ...game,
-      setupRolls: newRolls,
-      tieBreakGroups: tieGroups,
-      log: [`${prefix} Ties detected among: ${tiedNames}! Tied players must re-roll. Click 'Re-roll Tie-Break'.`, ...game.log],
-    };
+  for (let i = 0; i < botCount; i++) players.push(makePlayer(`bot${i + 1}`, names[i], false, true));
+
+  let game = dealStartingHands(baseGame("bots", players));
+  // Bots roll right away; humans roll with playerRollForOrder.
+  for (const p of game.players.filter(pl => pl.isBot)) {
+    const roll = rollDie();
+    game = { ...game, setupRolls: { ...game.setupRolls, [p.id]: roll }, orderRolls: { ...game.orderRolls, [p.id]: [roll] } };
   }
- 
-  return finalizeOrder(game, newRolls, prefix);
-}
- 
-export function resolveTieBreak(game) {
-  if (!game.tieBreakGroups.length) return game;
-  const tieGroups = [...game.tieBreakGroups];
-  const newRolls = { ...game.setupRolls };
-  const messages = [];
- 
-  const newTieGroups = [];
-  for (const group of tieGroups) {
-    group.forEach(pid => { newRolls[pid] = rollDie(); });
-    const rolls = group.map(pid => newRolls[pid]);
-    const rollMsg = group.map((pid, i) => `${game.players.find(p => p.id === pid)?.name} rolled ${rolls[i]}`).join(", ");
-    messages.push(`Tie-break: ${rollMsg}`);
- 
-    // Check if still tied
-    const rollCounts = {};
-    rolls.forEach(v => { rollCounts[v] = (rollCounts[v] || 0) + 1; });
-    const stillTied = Object.keys(rollCounts).filter(v => rollCounts[v] > 1).map(Number);
-    if (stillTied.length > 0) {
-      stillTied.forEach(v => {
-        const stillTiedPids = group.filter((pid, i) => rolls[i] === v);
-        newTieGroups.push(stillTiedPids);
-      });
-    }
-  }
- 
-  if (newTieGroups.length > 0) {
-    const tiedNames = newTieGroups.flat().map(pid => game.players.find(p => p.id === pid)?.name).join(", ");
-    return {
-      ...game,
-      setupRolls: newRolls,
-      tieBreakGroups: newTieGroups,
-      log: [...messages, `Still tied: ${tiedNames}. Re-roll again!`, ...game.log],
-    };
-  }
- 
-  return finalizeOrder({ ...game, tieBreakGroups: [] }, newRolls, messages.join(" | "));
-}
- 
-function finalizeOrder(game, rollMap, prefix = "") {
-  const entries = game.players.map(p => ({ playerId: p.id, name: p.name, roll: rollMap[p.id] ?? 0 }));
-  const sorted = [...entries].sort((a, b) => b.roll - a.roll);
-  const orderStr = sorted.map((e, i) => `${i + 1}. ${e.name} (rolled ${e.roll})`).join(", ");
   return {
     ...game,
-    setupRolls: rollMap,
+    log: [
+      "Click 'Roll For Turn Order' to roll the die!",
+      "Game started! Each player draws 4 Door + 4 Treasure cards.",
+    ],
+  };
+}
+
+export function createLocalGame() {
+  const game = dealStartingHands(baseGame("local", [makePlayer("p1", "You", true)]));
+  return {
+    ...game,
+    setupRolls: { p1: 1 }, orderRolls: { p1: [1] },
+    turnOrder: [{ playerId: "p1", name: "You", roll: 1, tieBreaks: [] }],
+    activePlayerId: "p1", phase: PHASES.KICK_OPEN_DOOR,
+    log: ["Solo game started! Equip items before kicking the door."],
+  };
+}
+
+// ─── SMALL HELPERS ────────────────────────────────────────────────────────────
+function getPlayer(game, playerId) {
+  return game.players.find(p => p.id === playerId);
+}
+
+function updatePlayer(game, playerId, updater) {
+  return { ...game, players: game.players.map(p => p.id === playerId ? updater(p) : p) };
+}
+
+function addLog(game, ...lines) {
+  return { ...game, log: [...lines, ...game.log] };
+}
+
+export function isInCombat(game) {
+  return game.phase === PHASES.COMBAT || game.phase === PHASES.RUN_AWAY;
+}
+
+// Returns an error message if `playerId` may not take a turn action right now.
+function turnError(game, playerId) {
+  if (game.winner) return "The game is over.";
+  if (!getPlayer(game, playerId)) return "Unknown player.";
+  if (game.phase === PHASES.ROLL_FOR_ORDER) return "Roll for turn order first.";
+  if (game.phase === PHASES.LOOT_BODY) return "Wait until the body has been looted.";
+  if (game.activePlayerId !== playerId) return "It's not your turn.";
+  return null;
+}
+
+function removeFromHand(game, playerId, instanceId) {
+  return updatePlayer(game, playerId, p => ({ ...p, hand: p.hand.filter(c => c.instanceId !== instanceId) }));
+}
+
+function discardPile(game, cards) {
+  const list = cards.filter(Boolean);
+  return {
+    ...game,
+    doorDiscard: [...list.filter(c => c.deck === "door"), ...game.doorDiscard],
+    treasureDiscard: [...list.filter(c => c.deck === "treasure"), ...game.treasureDiscard],
+  };
+}
+
+// ─── ROLL FOR ORDER ───────────────────────────────────────────────────────────
+// Each player's order key is [first roll, tie-break roll, ...]. Ties are only
+// broken among the tied players; the first roll always keeps its priority.
+function compareKeys(a = [], b = []) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const diff = (b[i] ?? 0) - (a[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function nameOf(game, playerId) {
+  return getPlayer(game, playerId)?.name ?? playerId;
+}
+
+export function playerRollForOrder(game, playerId) {
+  if (game.phase !== PHASES.ROLL_FOR_ORDER) return game;
+  if (!getPlayer(game, playerId)) return game;
+  if (game.tieBreakGroups.length) return addLog(game, "Tied players must re-roll the tie-break first.");
+  if (game.orderRolls[playerId]) return addLog(game, `${nameOf(game, playerId)} already rolled.`);
+
+  const roll = rollDie();
+  const next = addLog({
+    ...game,
+    setupRolls: { ...game.setupRolls, [playerId]: roll },
+    orderRolls: { ...game.orderRolls, [playerId]: [roll] },
+  }, `${nameOf(game, playerId)} rolled ${roll}!`);
+
+  const waiting = next.players.filter(p => !next.orderRolls[p.id]);
+  if (waiting.length) return addLog(next, `Waiting for ${waiting.map(p => p.name).join(", ")} to roll.`);
+  return resolveOrderRolls(next);
+}
+
+function findTieGroups(game) {
+  const groups = {};
+  for (const p of game.players) {
+    const key = JSON.stringify(game.orderRolls[p.id] || []);
+    (groups[key] ||= []).push(p.id);
+  }
+  return Object.values(groups).filter(g => g.length > 1);
+}
+
+function resolveOrderRolls(game) {
+  const tieGroups = findTieGroups(game);
+  if (tieGroups.length) {
+    const desc = tieGroups.map(g => g.map(pid => nameOf(game, pid)).join(" & ")).join("; ");
+    return addLog({ ...game, tieBreakGroups: tieGroups }, `Tie between ${desc}! Tied players re-roll.`);
+  }
+  return finalizeOrder(game);
+}
+
+// Any participant can trigger the re-roll; only the tied players roll again.
+export function resolveTieBreak(game, playerId) {
+  if (game.phase !== PHASES.ROLL_FOR_ORDER || !game.tieBreakGroups.length) return game;
+  if (!getPlayer(game, playerId)) return game;
+  const orderRolls = { ...game.orderRolls };
+  const messages = [];
+  for (const group of game.tieBreakGroups) {
+    const rolls = group.map(pid => {
+      const r = rollDie();
+      orderRolls[pid] = [...(orderRolls[pid] || []), r];
+      return `${nameOf(game, pid)} rolled ${r}`;
+    });
+    messages.push(`Tie-break: ${rolls.join(", ")}`);
+  }
+  return resolveOrderRolls(addLog({ ...game, orderRolls, tieBreakGroups: [] }, messages.join(" | ")));
+}
+
+function finalizeOrder(game) {
+  const sorted = [...game.players]
+    .sort((a, b) => compareKeys(game.orderRolls[a.id], game.orderRolls[b.id]))
+    .map(p => {
+      const [roll, ...tieBreaks] = game.orderRolls[p.id] || [0];
+      return { playerId: p.id, name: p.name, roll, tieBreaks };
+    });
+  const orderStr = sorted.map((e, i) => `${i + 1}. ${e.name}`).join(", ");
+  return addLog({
+    ...game,
     tieBreakGroups: [],
     turnOrder: sorted,
     activePlayerId: sorted[0].playerId,
     phase: PHASES.KICK_OPEN_DOOR,
-    log: [`${prefix} Turn order: ${orderStr}. ${sorted[0].name} goes first!`, ...game.log],
-  };
+  }, `Turn order: ${orderStr}. ${sorted[0].name} goes first!`);
 }
- 
+
+// ─── COMBAT STRENGTH ──────────────────────────────────────────────────────────
 export function getCombatBonus(player) {
   const cards = [
     player.equipped.headgear, player.equipped.armor, player.equipped.footgear,
@@ -390,563 +447,596 @@ export function getCombatBonus(player) {
   ];
   return cards.reduce((sum, card) => sum + (card?.bonus || 0), 0);
 }
- 
+
 export function getCombatStrength(player) {
   return player.level + getCombatBonus(player);
 }
- 
-function updatePlayer(game, playerId, updater) {
-  return { ...game, players: game.players.map(p => p.id === playerId ? updater(p) : p) };
+
+export function getCombatTotals(game) {
+  if (!game.combat) return null;
+  const player = getPlayer(game, game.activePlayerId);
+  const oneShotBonus = game.combat.oneShots.reduce((sum, c) => sum + (c.bonus || 0), 0);
+  return {
+    player: getCombatStrength(player) + oneShotBonus + (game.combat.extraBonus || 0),
+    monster: game.combat.monster.level,
+    oneShotBonus,
+  };
 }
- 
-function updateActivePlayer(game, updater) {
-  return updatePlayer(game, game.activePlayerId, updater);
+
+// ─── TURN ADVANCE (the only place the active player changes) ─────────────────
+function advanceTurn(game, message = null) {
+  const order = game.turnOrder;
+  const idx = order.findIndex(t => t.playerId === game.activePlayerId);
+  let nextEntry = null;
+  for (let step = 1; step <= order.length; step++) {
+    const entry = order[(idx + step) % order.length];
+    const p = getPlayer(game, entry.playerId);
+    if (p && !p.eliminated) { nextEntry = entry; break; }
+  }
+  if (!nextEntry) return game;
+
+  let next = {
+    ...game,
+    activePlayerId: nextEntry.playerId,
+    phase: PHASES.KICK_OPEN_DOOR,
+    combat: null,
+    lootBody: null,
+    pendingEquip: null,
+    lastDoorWasMonster: false,
+  };
+  if (message) next = addLog(next, message);
+  if (getPlayer(next, nextEntry.playerId)?.dead) next = respawn(next, nextEntry.playerId);
+  const whose = getPlayer(next, nextEntry.playerId)?.isMe ? "Your" : `${nextEntry.name}'s`;
+  return addLog(next, `${whose} turn — equip items before kicking the door!`);
 }
- 
+
+// A dead player comes back at Level 1 at the start of their next turn with a
+// fresh 4 Door + 4 Treasure hand, like starting the game over.
+function respawn(game, playerId) {
+  const dealt = drawStartingCards(game);
+  const next = updatePlayer(dealt.game, playerId, p => ({
+    ...p, dead: false, level: 1, hand: dealt.cards,
+  }));
+  return addLog(next, `✨ ${nameOf(game, playerId)} returns at Level 1 and draws 4 Door + 4 Treasure cards.`);
+}
+
+// ─── EQUIPMENT LOSS ───────────────────────────────────────────────────────────
+const SLOT_KEYS = ["headgear", "armor", "footgear", "hand1", "hand2"];
+
+// Removes one carried item (slot or "other") and puts it in the treasure discard.
+function discardCarriedItem(game, playerId, instanceId) {
+  const player = getPlayer(game, playerId);
+  if (!player || !instanceId) return { game, card: null };
+  const eq = { ...player.equipped, other: [...(player.equipped.other || [])] };
+  let card = null;
+  for (const slot of SLOT_KEYS) {
+    if (eq[slot]?.instanceId === instanceId) { card = eq[slot]; eq[slot] = null; }
+  }
+  const otherHit = eq.other.find(c => c.instanceId === instanceId);
+  if (otherHit) { card = otherHit; eq.other = eq.other.filter(c => c.instanceId !== instanceId); }
+  card ||= player.inPlay.find(c => c.instanceId === instanceId) || null;
+  if (!card) return { game, card: null };
+
+  const next = updatePlayer(game, playerId, p => ({
+    ...p, equipped: eq, inPlay: p.inPlay.filter(c => c.instanceId !== instanceId),
+  }));
+  return { game: discardPile(next, [card]), card };
+}
+
+function loseSlots(game, playerId, slots) {
+  let next = game;
+  const lost = [];
+  for (const slot of slots) {
+    const card = getPlayer(next, playerId)?.equipped[slot];
+    if (!card) continue;
+    const res = discardCarriedItem(next, playerId, card.instanceId);
+    next = res.game;
+    if (res.card) lost.push(res.card);
+  }
+  return { game: next, lost };
+}
+
+// Loses the best equipped hand weapon, whichever hand it is in.
+function loseOneWeapon(game, playerId) {
+  const p = getPlayer(game, playerId);
+  const weapons = [p.equipped.hand1, p.equipped.hand2].filter(Boolean);
+  if (!weapons.length) return { game, lost: [] };
+  const best = weapons.reduce((a, b) => ((b.bonus || 0) > (a.bonus || 0) ? b : a));
+  const res = discardCarriedItem(game, playerId, best.instanceId);
+  return { game: res.game, lost: res.card ? [res.card] : [] };
+}
+
+function loseBigItem(game, playerId) {
+  const p = getPlayer(game, playerId);
+  const carried = [...SLOT_KEYS.map(s => p.equipped[s]), ...(p.equipped.other || [])].filter(Boolean);
+  const big = carried.find(c => c.big);
+  if (!big) return { game, lost: [] };
+  const res = discardCarriedItem(game, playerId, big.instanceId);
+  return { game: res.game, lost: res.card ? [res.card] : [] };
+}
+
+function loseDoorCard(game, playerId, field) {
+  const card = getPlayer(game, playerId)?.[field];
+  if (!card) return { game, lost: [] };
+  const next = updatePlayer(game, playerId, p => ({
+    ...p, [field]: null, inPlay: p.inPlay.filter(c => c.instanceId !== card.instanceId),
+  }));
+  return { game: discardPile(next, [card]), lost: [card] };
+}
+
+function loseLevels(game, playerId, n) {
+  return updatePlayer(game, playerId, p => ({ ...p, level: Math.max(1, p.level - n) }));
+}
+
+function loseRandomHandCards(game, playerId, n) {
+  const hand = [...(getPlayer(game, playerId)?.hand || [])];
+  const lost = [];
+  for (let i = 0; i < n && hand.length; i++) {
+    lost.push(hand.splice(Math.floor(Math.random() * hand.length), 1)[0]);
+  }
+  const next = updatePlayer(game, playerId, p => ({ ...p, hand }));
+  return { game: discardPile(next, lost), lost };
+}
+
+function lostSuffix(lost) {
+  return lost.length ? ` (lost ${lost.map(c => c.name).join(", ")})` : " (nothing to lose)";
+}
+
+// ─── CURSES ───────────────────────────────────────────────────────────────────
+function applyCurse(game, card, targetPlayerId) {
+  const name = card.name;
+  let next = game;
+  let detail = "";
+
+  if (name.includes("Lose 2 Level")) next = loseLevels(next, targetPlayerId, 2);
+  else if (name.includes("Headgear")) { const r = loseSlots(next, targetPlayerId, ["headgear"]); next = r.game; detail = lostSuffix(r.lost); }
+  else if (name.includes("Footgear")) { const r = loseSlots(next, targetPlayerId, ["footgear"]); next = r.game; detail = lostSuffix(r.lost); }
+  else if (name.includes("Lose Your Armor")) { const r = loseSlots(next, targetPlayerId, ["armor"]); next = r.game; detail = lostSuffix(r.lost); }
+  else if (name.includes("Lose a Weapon") || name.includes("Sword Geek")) { const r = loseOneWeapon(next, targetPlayerId); next = r.game; detail = lostSuffix(r.lost); }
+  else if (name.includes("Lose Your Race")) { const r = loseDoorCard(next, targetPlayerId, "race"); next = r.game; detail = lostSuffix(r.lost); }
+  else if (name.includes("Lose Your Class") || name.includes("Change Class")) { const r = loseDoorCard(next, targetPlayerId, "classCard"); next = r.game; detail = lostSuffix(r.lost); }
+  else if (name.includes("Big Item")) {
+    const r = loseBigItem(next, targetPlayerId);
+    next = r.lost.length ? r.game : loseLevels(next, targetPlayerId, 1);
+    detail = r.lost.length ? lostSuffix(r.lost) : " (no Big item, lost a level instead)";
+  } else next = loseLevels(next, targetPlayerId, 1);
+
+  next = discardPile(next, [card]);
+  return { game: { ...next, tableCards: next.tableCards.filter(c => c.instanceId !== card.instanceId) }, detail };
+}
+
+// ─── BAD STUFF ────────────────────────────────────────────────────────────────
+function applyBadStuff(game, playerId, monster) {
+  const bs = (monster.badStuff || "").toLowerCase();
+  let next = game;
+  const lost = [];
+  const take = (res) => { next = res.game; lost.push(...res.lost); };
+
+  const levelMatch = bs.match(/lose (\d+) level/);
+  if (levelMatch) next = loseLevels(next, playerId, Number(levelMatch[1]));
+  if (bs.includes("footgear")) take(loseSlots(next, playerId, ["footgear"]));
+  if (bs.includes("headgear")) take(loseSlots(next, playerId, ["headgear"]));
+  if (bs.includes("armor")) take(loseSlots(next, playerId, ["armor"]));
+  if (bs.includes("hand weapons")) take(loseSlots(next, playerId, ["hand1", "hand2"]));
+  else if (bs.includes("hand weapon")) take(loseOneWeapon(next, playerId));
+  if (bs.includes("class card")) take(loseDoorCard(next, playerId, "classCard"));
+  if (bs.includes("race card")) take(loseDoorCard(next, playerId, "race"));
+  const handMatch = bs.match(/lose (\d+) cards from your hand/);
+  if (handMatch) take(loseRandomHandCards(next, playerId, Number(handMatch[1])));
+  return { game: next, lost };
+}
+
+// ─── DEATH & LOOT THE BODY ────────────────────────────────────────────────────
+// Dying: everything you carry (hand, equipment, class, race) is laid out for the
+// others to loot, highest level first, one card each. You drop to Level 1 and
+// return at the start of your next turn.
+function killPlayer(game, playerId) {
+  const p = getPlayer(game, playerId);
+  const seen = new Set();
+  const cards = [
+    ...p.hand, ...p.inPlay,
+    ...SLOT_KEYS.map(s => p.equipped[s]), ...(p.equipped.other || []),
+    p.classCard, p.race,
+  ].filter(c => c && !seen.has(c.instanceId) && seen.add(c.instanceId));
+
+  let next = updatePlayer(game, playerId, pl => ({
+    ...pl, dead: true, level: 1, hand: [], inPlay: [],
+    equipped: emptyEquipment(), classCard: null, race: null,
+  }));
+
+  const tieRoll = Object.fromEntries(next.players.map(pl => [pl.id, Math.random()]));
+  const lootOrder = next.players
+    .filter(pl => pl.id !== playerId && !pl.dead && !pl.eliminated)
+    .sort((a, b) => (b.level - a.level) || (tieRoll[b.id] - tieRoll[a.id]))
+    .map(pl => pl.id);
+
+  next = {
+    ...next,
+    phase: PHASES.LOOT_BODY,
+    combat: null,
+    lastDoorWasMonster: false,
+    lootBody: { deadPlayerId: playerId, cards, lootOrder, lootIndex: 0 },
+  };
+  if (!cards.length || !lootOrder.length) return finishLooting(next);
+  return autoLootBots(next);
+}
+
+export function currentLooterId(game) {
+  if (game.phase !== PHASES.LOOT_BODY || !game.lootBody) return null;
+  return game.lootBody.lootOrder[game.lootBody.lootIndex] ?? null;
+}
+
+export function lootBodyTake(game, playerId, cardInstanceId) {
+  if (currentLooterId(game) !== playerId) return game;
+  const { cards, lootIndex, lootOrder } = game.lootBody;
+  const card = cards.find(c => c.instanceId === cardInstanceId);
+  if (!card) return game;
+
+  let next = updatePlayer(game, playerId, p => ({ ...p, hand: [card, ...p.hand] }));
+  const remaining = cards.filter(c => c.instanceId !== cardInstanceId);
+  next = addLog(
+    { ...next, lootBody: { ...game.lootBody, cards: remaining, lootIndex: lootIndex + 1 } },
+    `${nameOf(game, playerId)} looted ${card.name} from ${nameOf(game, game.lootBody.deadPlayerId)}'s body.`,
+  );
+  if (!remaining.length || lootIndex + 1 >= lootOrder.length) return finishLooting(next);
+  return autoLootBots(next);
+}
+
+// Bots take the strongest card available when it's their pick.
+export function autoLootBots(game) {
+  let next = game;
+  while (next.phase === PHASES.LOOT_BODY) {
+    const looter = getPlayer(next, currentLooterId(next));
+    if (!looter?.isBot) break;
+    const best = [...next.lootBody.cards].sort((a, b) =>
+      ((b.bonus || 0) - (a.bonus || 0)) || ((b.value || 0) - (a.value || 0)))[0];
+    next = lootBodyTake(next, looter.id, best.instanceId);
+  }
+  return next;
+}
+
+function finishLooting(game) {
+  const leftovers = game.lootBody?.cards || [];
+  const next = discardPile({ ...game, lootBody: null }, leftovers);
+  return advanceTurn(next, `Body looted${leftovers.length ? `; ${leftovers.length} leftover card(s) discarded` : ""}.`);
+}
+
 // ─── KICK OPEN THE DOOR ──────────────────────────────────────────────────────
-export function kickOpenDoor(game) {
+export function kickOpenDoor(game, playerId) {
+  const err = turnError(game, playerId);
+  if (err) return addLog(game, err);
   if (game.phase !== PHASES.KICK_OPEN_DOOR) return game;
   const pulled = draw(game.doorDeck, game.doorDiscard);
   const card = pulled.card;
-  if (!card) return { ...game, log: ["The door deck is empty!", ...game.log] };
- 
+  if (!card) return addLog(game, "The door deck is empty!");
+
   let next = { ...game, doorDeck: pulled.deck, doorDiscard: pulled.discard, tableCards: [card, ...game.tableCards] };
- 
+
   if (card.type === "monster") {
-    next = {
+    return addLog({
       ...next,
       phase: PHASES.COMBAT,
       lastDoorWasMonster: true,
       combat: { monster: card, oneShots: [], extraBonus: 0 },
-      log: [`FACE UP — ${card.name} (Lv ${card.level}) attacks! Win for ${card.treasures} Treasure${card.treasures !== 1 ? "s" : ""}.`, ...next.log],
-    };
-  } else if (card.type === "curse") {
-    next = applyCurse(next, card, game.activePlayerId);
-    next = { ...next, phase: PHASES.LOOK_OR_LOOT, lastDoorWasMonster: false, log: [`FACE UP — ${card.name}! ${card.effect}`, ...next.log] };
-  } else {
-    next = updateActivePlayer(next, p => ({ ...p, hand: [card, ...p.hand] }));
-    next = { ...next, phase: PHASES.LOOK_OR_LOOT, lastDoorWasMonster: false,
-      tableCards: next.tableCards.filter(c => c.instanceId !== card.instanceId),
-      log: [`FACE UP — ${card.name} drawn. Goes to your hand (can't use immediately).`, ...next.log] };
+    }, `FACE UP — ${card.name} (Lv ${card.level}) attacks! Win for ${card.treasures} Treasure${card.treasures !== 1 ? "s" : ""}.`);
   }
-  return next;
-}
- 
-// ─── APPLY CURSE to a specific target player ─────────────────────────────────
-function applyCurse(game, card, targetPlayerId) {
-  let next = game;
-  const name = card.name;
-  const up = (fn) => updatePlayer(next, targetPlayerId, fn);
- 
-  if (name.includes("Lose 2 Level")) next = up(p => ({ ...p, level: Math.max(1, p.level - 2) }));
-  else if (name.includes("Lose a Level") || name.includes("Duck") || name.includes("Chicken") ||
-           name.includes("Malign") || name.includes("Obnoxious") || name.includes("Tax") ||
-           name.includes("Book") || name.includes("Bad Smell") || name.includes("Face Freeze") ||
-           name.includes("Ancient")) next = up(p => ({ ...p, level: Math.max(1, p.level - 1) }));
-  else if (name.includes("Headgear")) next = up(p => ({ ...p, equipped: { ...p.equipped, headgear: null } }));
-  else if (name.includes("Footgear")) next = up(p => ({ ...p, equipped: { ...p.equipped, footgear: null } }));
-  else if (name.includes("Lose Your Armor")) next = up(p => ({ ...p, equipped: { ...p.equipped, armor: null } }));
-  else if (name.includes("Lose a Weapon") || name.includes("Sword Geek")) next = up(p => ({ ...p, equipped: { ...p.equipped, hand1: null } }));
-  else if (name.includes("Lose Your Race")) next = up(p => ({ ...p, race: null }));
-  else if (name.includes("Lose Your Class") || name.includes("Change Class")) next = up(p => ({ ...p, classCard: null }));
-  else if (name.includes("Big Item")) {
-    const target = next.players.find(p => p.id === targetPlayerId);
-    const hasBig = [target?.equipped.hand1, target?.equipped.hand2, ...(target?.equipped.other || [])].some(c => c?.big);
-    if (!hasBig) next = up(p => ({ ...p, level: Math.max(1, p.level - 1) }));
+  if (card.type === "curse") {
+    const res = applyCurse(next, card, playerId);
+    return addLog({ ...res.game, phase: PHASES.LOOK_OR_LOOT, lastDoorWasMonster: false },
+      `FACE UP — ${card.name}! ${card.effect}${res.detail}`);
   }
-  return {
-    ...next,
-    doorDiscard: [card, ...next.doorDiscard],
+  next = updatePlayer(next, playerId, p => ({ ...p, hand: [card, ...p.hand] }));
+  return addLog({
+    ...next, phase: PHASES.LOOK_OR_LOOT, lastDoorWasMonster: false,
     tableCards: next.tableCards.filter(c => c.instanceId !== card.instanceId),
-  };
+  }, `FACE UP — ${card.name} drawn and added to ${nameOf(game, playerId)}'s hand.`);
 }
- 
-export function lootRoom(game) {
+
+export function lootRoom(game, playerId) {
+  if (turnError(game, playerId)) return game;
   if (game.phase !== PHASES.LOOK_OR_LOOT || game.lastDoorWasMonster) return game;
   const pulled = draw(game.doorDeck, game.doorDiscard);
   if (!pulled.card) return game;
   let next = { ...game, doorDeck: pulled.deck, doorDiscard: pulled.discard };
-  next = updateActivePlayer(next, p => ({ ...p, hand: [pulled.card, ...p.hand] }));
-  return { ...next, phase: PHASES.CHARITY, log: ["Looted the room — 1 face-down Door card to hand.", ...next.log] };
+  next = updatePlayer(next, playerId, p => ({ ...p, hand: [pulled.card, ...p.hand] }));
+  return addLog({ ...next, phase: PHASES.CHARITY }, "Looted the room — 1 face-down Door card to hand.");
 }
- 
-export function lookForTrouble(game, cardInstanceId) {
+
+export function lookForTrouble(game, playerId, cardInstanceId) {
+  if (turnError(game, playerId)) return game;
   if (game.phase !== PHASES.LOOK_OR_LOOT || game.lastDoorWasMonster) return game;
-  const player = game.players.find(p => p.id === game.activePlayerId);
-  const monster = player?.hand.find(c => c.instanceId === cardInstanceId && c.type === "monster");
-  if (!monster) return { ...game, log: ["Select a monster from your hand first.", ...game.log] };
-  let next = updateActivePlayer(game, p => ({ ...p, hand: p.hand.filter(c => c.instanceId !== monster.instanceId) }));
-  return {
+  const monster = getPlayer(game, playerId)?.hand.find(c => c.instanceId === cardInstanceId && c.type === "monster");
+  if (!monster) return addLog(game, "Select a monster from your hand first.");
+  const next = removeFromHand(game, playerId, monster.instanceId);
+  return addLog({
     ...next, phase: PHASES.COMBAT, lastDoorWasMonster: true,
     combat: { monster, oneShots: [], extraBonus: 0 },
     tableCards: [monster, ...next.tableCards],
-    log: [`You challenged ${monster.name}! Lv ${monster.level} — ${monster.treasures} Treasure${monster.treasures !== 1 ? "s" : ""}.`, ...next.log],
-  };
+  }, `${nameOf(game, playerId)} went looking for trouble: ${monster.name}! Lv ${monster.level} — ${monster.treasures} Treasure${monster.treasures !== 1 ? "s" : ""}.`);
 }
- 
-// ─── USE CARD ─────────────────────────────────────────────────────────────────
-// Curses: any player can play them on any target as long as the caster is NOT the active combatant
-// targetPlayerId: who the curse targets (if null, defaults to active player)
-export function useCard(game, cardInstanceId, targetPlayerId = null) {
-  const me = game.players.find(p => p.isMe);
+
+// ─── PLAY A CARD ──────────────────────────────────────────────────────────────
+// Curses can be played by anyone on anyone, except by the player who is
+// currently fighting. Everything else needs it to be the player's turn.
+export function playCard(game, playerId, cardInstanceId, targetPlayerId = null) {
+  const me = getPlayer(game, playerId);
   if (!me) return game;
   const card = me.hand.find(c => c.instanceId === cardInstanceId);
   if (!card) return game;
- 
-  // CURSES — can play on anyone, as long as I'm not in active combat
+
   if (card.type === "curse") {
-    const iAmActiveCombatant = (game.phase === PHASES.COMBAT || game.phase === "Run Away") && game.activePlayerId === me.id;
-    if (iAmActiveCombatant) return { ...game, log: ["You can't play curses while you're in active combat!", ...game.log] };
+    if (game.winner) return addLog(game, "The game is over.");
+    if (game.phase === PHASES.ROLL_FOR_ORDER || game.phase === PHASES.LOOT_BODY) return addLog(game, "Curses can't be played right now.");
+    if (isInCombat(game) && game.activePlayerId === playerId) return addLog(game, "You can't play curses while you're in active combat!");
     const target = targetPlayerId || game.activePlayerId;
-    const targetPlayer = game.players.find(p => p.id === target);
-    let next = updatePlayer(game, me.id, p => ({ ...p, hand: p.hand.filter(c => c.instanceId !== card.instanceId) }));
-    next = applyCurse(next, card, target);
-    return { ...next, log: [`Played ${card.name} on ${targetPlayer?.name || "target"}! ${card.effect}`, ...next.log] };
+    const targetPlayer = getPlayer(game, target);
+    if (!targetPlayer || targetPlayer.dead) return addLog(game, "That player can't be cursed right now.");
+    const res = applyCurse(removeFromHand(game, playerId, card.instanceId), card, target);
+    return addLog(res.game, `${me.name} played ${card.name} on ${targetPlayer.name}! ${card.effect}${res.detail}`);
   }
- 
-  // For all other card types, must be your turn
-  if (me.id !== game.activePlayerId) return { ...game, log: ["It's not your turn.", ...game.log] };
- 
-  if (card.type === "class") {
-    if (game.phase === PHASES.COMBAT || game.phase === "Run Away") return { ...game, log: ["Can't change class during combat.", ...game.log] };
-    const oldClass = me.classCard;
-    return updateActivePlayer({
-      ...game,
-      log: ["You are now a " + card.name + "!" + (oldClass ? " (" + oldClass.name + " discarded)" : ""), ...game.log],
-      doorDiscard: oldClass ? [oldClass, ...game.doorDiscard] : game.doorDiscard,
-    }, p => ({
-      ...p, classCard: card,
+
+  const err = turnError(game, playerId);
+  if (err) return addLog(game, err);
+  const combat = isInCombat(game);
+
+  if (card.type === "class" || card.type === "race") {
+    if (combat) return addLog(game, `Can't change ${card.type} during combat.`);
+    const field = card.type === "class" ? "classCard" : "race";
+    const old = me[field];
+    const next = updatePlayer(discardPile(game, [old]), playerId, p => ({
+      ...p, [field]: card,
       hand: p.hand.filter(c => c.instanceId !== card.instanceId),
-      inPlay: [card, ...p.inPlay.filter(c => c.instanceId !== oldClass?.instanceId)],
+      inPlay: [card, ...p.inPlay.filter(c => c.instanceId !== old?.instanceId)],
     }));
-  }
-  if (card.type === "race") {
-    if (game.phase === PHASES.COMBAT || game.phase === "Run Away") return { ...game, log: ["Can't change race during combat.", ...game.log] };
-    const oldRace = me.race;
-    return updateActivePlayer({
-      ...game,
-      log: ["You are now " + card.name + "!" + (oldRace ? " (" + oldRace.name + " discarded)" : ""), ...game.log],
-      doorDiscard: oldRace ? [oldRace, ...game.doorDiscard] : game.doorDiscard,
-    }, p => ({
-      ...p, race: card,
-      hand: p.hand.filter(c => c.instanceId !== card.instanceId),
-      inPlay: [card, ...p.inPlay.filter(c => c.instanceId !== oldRace?.instanceId)],
-    }));
+    return addLog(next, `${me.name} is now ${card.type === "class" ? "a " : ""}${card.name}!${old ? ` (${old.name} discarded)` : ""}`);
   }
   if (card.type === "levelup") {
-    if (game.phase === PHASES.COMBAT || game.phase === "Run Away") return { ...game, log: ["Can't use Go Up a Level during combat.", ...game.log] };
-    return updateActivePlayer({
-      ...game, treasureDiscard: [card, ...game.treasureDiscard],
-      log: [`Used Go Up a Level — +1 level (max 9 this way).`, ...game.log],
-    }, p => ({ ...p, level: Math.min(9, p.level + 1), hand: p.hand.filter(c => c.instanceId !== card.instanceId) }));
+    if (combat) return addLog(game, "Can't use Go Up a Level during combat.");
+    if (me.level >= 9) return addLog(game, "Level 10 can only be reached by defeating a monster.");
+    const next = updatePlayer(discardPile(game, [card]), playerId, p => ({
+      ...p, level: Math.min(9, p.level + 1), hand: p.hand.filter(c => c.instanceId !== card.instanceId),
+    }));
+    return addLog(next, `${me.name} used Go Up a Level — +1 level (max 9 this way).`);
   }
   if (card.type === "item") {
-    if (game.phase === PHASES.COMBAT || game.phase === "Run Away") return { ...game, log: ["Can't equip items during combat!", ...game.log] };
-    return equipItem(game, card);
+    if (combat) return addLog(game, "Can't equip items during combat!");
+    return equipItem(game, playerId, card);
   }
   if (card.type === "oneshot") {
-    if (game.phase !== PHASES.COMBAT) return { ...game, log: [`${card.name} can only be used during your combat turn.`, ...game.log] };
-    const next = updateActivePlayer(game, p => ({ ...p, hand: p.hand.filter(c => c.instanceId !== card.instanceId) }));
-    return {
-      ...next, combat: { ...next.combat, oneShots: [...(next.combat?.oneShots || []), card] },
-      treasureDiscard: [card, ...next.treasureDiscard],
-      log: [`Used ${card.name} in combat for +${card.bonus || 0}!`, ...next.log],
-    };
+    if (game.phase !== PHASES.COMBAT) return addLog(game, `${card.name} can only be used during your combat.`);
+    const next = discardPile(removeFromHand(game, playerId, card.instanceId), [card]);
+    return addLog({ ...next, combat: { ...next.combat, oneShots: [...next.combat.oneShots, card] } },
+      `Used ${card.name} in combat for +${card.bonus || 0}!`);
   }
-  return { ...game, log: [`${card.name} cannot be played right now.`, ...game.log] };
+  return addLog(game, `${card.name} cannot be played right now.`);
 }
- 
-function equipItem(game, card) {
-  const me = game.players.find(p => p.id === game.activePlayerId);
-  const eq = {
-    headgear: me.equipped.headgear,
-    armor: me.equipped.armor,
-    footgear: me.equipped.footgear,
-    hand1: me.equipped.hand1,
-    hand2: me.equipped.hand2,
-    other: [...(me.equipped.other || [])],
-  };
 
+// ─── EQUIP ────────────────────────────────────────────────────────────────────
+function copyEquipment(eq) {
+  return { ...eq, other: [...(eq.other || [])] };
+}
+
+function isTwoHanded(card) {
+  return (card?.hands || 1) === 2;
+}
+
+function equipItem(game, playerId, card) {
+  const me = getPlayer(game, playerId);
+  const eq = copyEquipment(me.equipped);
   let conflictSlots = [];
 
   if (card.slot === "hand") {
-    const isTwo = (card.hands || 1) === 2;
-    const h1IsTwo = (eq.hand1?.hands || 1) === 2;
-
-    if (isTwo) {
-      if (!eq.hand1 && !eq.hand2) {
-        eq.hand1 = card;
-      } else {
-        conflictSlots = [
-          ...(eq.hand1 ? ["hand1"] : []),
-          ...(eq.hand2 ? ["hand2"] : []),
-        ];
-      }
-    } else {
-      if (h1IsTwo) {
-        conflictSlots = ["hand1"];
-      } else if (!eq.hand1) {
-        eq.hand1 = card;
-      } else if (!eq.hand2) {
-        eq.hand2 = card;
-      } else {
-        conflictSlots = ["hand1", "hand2"];
-      }
-    }
-  } else if (card.slot === "armor") {
-    if (eq.armor) conflictSlots = ["armor"];
-    else eq.armor = card;
-  } else if (card.slot === "headgear") {
-    if (eq.headgear) conflictSlots = ["headgear"];
-    else eq.headgear = card;
-  } else if (card.slot === "footgear") {
-    if (eq.footgear) conflictSlots = ["footgear"];
-    else eq.footgear = card;
+    const holdsTwoHander = isTwoHanded(eq.hand1) || isTwoHanded(eq.hand2);
+    if (isTwoHanded(card)) {
+      if (!eq.hand1 && !eq.hand2) eq.hand1 = card;
+      else conflictSlots = ["hand1", "hand2"].filter(s => eq[s]);
+    } else if (holdsTwoHander) {
+      conflictSlots = ["hand1", "hand2"].filter(s => eq[s]);
+    } else if (!eq.hand1) eq.hand1 = card;
+    else if (!eq.hand2) eq.hand2 = card;
+    else conflictSlots = ["hand1", "hand2"];
+  } else if (["armor", "headgear", "footgear"].includes(card.slot)) {
+    if (eq[card.slot]) conflictSlots = [card.slot];
+    else eq[card.slot] = card;
   } else if (card.slot === "other") {
-    // "Other" items have no slot requirements — unlimited
     eq.other.push(card);
   }
 
-  if (conflictSlots.length > 0) {
-    return {
-      ...game,
-      pendingEquip: { card, conflictSlots },
-      log: [`Slot${conflictSlots.length > 1 ? "s" : ""} full! Choose which item to replace, or cancel.`, ...game.log],
-    };
+  if (conflictSlots.length) {
+    return addLog({ ...game, pendingEquip: { playerId, card, conflictSlots } },
+      `Slot${conflictSlots.length > 1 ? "s" : ""} full! Choose which item to replace, or cancel.`);
   }
 
-  return updateActivePlayer(
-    { ...game, log: [`Equipped ${card.name} (+${card.bonus || 0}).`, ...game.log] },
-    p => ({
-      ...p,
-      equipped: eq,
-      hand: p.hand.filter(c => c.instanceId !== card.instanceId),
-      inPlay: [card, ...p.inPlay],
-    })
-  );
+  return addLog(updatePlayer(game, playerId, p => ({
+    ...p, equipped: eq,
+    hand: p.hand.filter(c => c.instanceId !== card.instanceId),
+    inPlay: [card, ...p.inPlay],
+  })), `${me.name} equipped ${card.name} (+${card.bonus || 0}).`);
 }
 
-// ─── CONFIRM EQUIPMENT REPLACE ────────────────────────────────────────────────
-export function confirmEquipReplace(game, slotToReplace) {
-  if (!game.pendingEquip) return game;
+export function confirmEquipReplace(game, playerId, slotToReplace) {
+  if (!game.pendingEquip || game.pendingEquip.playerId !== playerId) return game;
   const { card } = game.pendingEquip;
 
-  return updateActivePlayer(
-    { ...game, pendingEquip: null, log: [`Replaced ${slotToReplace} with ${card.name}.`, ...game.log] },
-    p => {
-      const eq = {
-        headgear: p.equipped.headgear,
-        armor: p.equipped.armor,
-        footgear: p.equipped.footgear,
-        hand1: p.equipped.hand1,
-        hand2: p.equipped.hand2,
-        other: [...(p.equipped.other || [])],
-      };
-
-      const returnToHand = [];
-      const replacedCard = eq[slotToReplace];
-      if (replacedCard) returnToHand.push(replacedCard);
-
-      // If equipping a 2-hand weapon, also clear the other hand slot
-      if (card.slot === "hand" && (card.hands || 1) === 2) {
-        const otherSlot = slotToReplace === "hand1" ? "hand2" : "hand1";
-        const otherCard = eq[otherSlot];
-        if (otherCard) returnToHand.push(otherCard);
+  return addLog(updatePlayer({ ...game, pendingEquip: null }, playerId, p => {
+    const eq = copyEquipment(p.equipped);
+    const returnToHand = [eq[slotToReplace]];
+    if (card.slot === "hand") {
+      // A two-hander always sits in hand1 and empties hand2, and a one-hander
+      // replacing a two-hander also frees the other hand.
+      const otherSlot = slotToReplace === "hand1" ? "hand2" : "hand1";
+      if (isTwoHanded(card) || isTwoHanded(eq[otherSlot])) {
+        returnToHand.push(eq[otherSlot]);
         eq[otherSlot] = null;
       }
-
+      eq[slotToReplace] = null;
+      if (isTwoHanded(card)) { eq.hand1 = card; eq.hand2 = null; }
+      else eq[slotToReplace] = card;
+    } else {
       eq[slotToReplace] = card;
-
-      const returnIds = new Set(returnToHand.map(c => c.instanceId));
-      const newHand = [
-        ...returnToHand,
-        ...p.hand.filter(c => c.instanceId !== card.instanceId),
-      ];
-      const newInPlay = [
-        card,
-        ...p.inPlay.filter(c => !returnIds.has(c.instanceId) && c.instanceId !== card.instanceId),
-      ];
-
-      return { ...p, equipped: eq, hand: newHand, inPlay: newInPlay };
     }
-  );
+    const returned = returnToHand.filter(Boolean);
+    const returnIds = new Set(returned.map(c => c.instanceId));
+    return {
+      ...p, equipped: eq,
+      hand: [...returned, ...p.hand.filter(c => c.instanceId !== card.instanceId)],
+      inPlay: [card, ...p.inPlay.filter(c => !returnIds.has(c.instanceId) && c.instanceId !== card.instanceId)],
+    };
+  }), `Replaced ${slotToReplace} with ${card.name}.`);
 }
 
-// ─── CANCEL PENDING EQUIP ─────────────────────────────────────────────────────
-export function cancelEquip(game) {
-  return { ...game, pendingEquip: null, log: ["Equip cancelled.", ...game.log] };
+export function cancelEquip(game, playerId) {
+  if (!game.pendingEquip || game.pendingEquip.playerId !== playerId) return game;
+  return addLog({ ...game, pendingEquip: null }, "Equip cancelled.");
 }
 
-// ─── DISCARD A CARD FROM HAND ─────────────────────────────────────────────────
-export function discardCard(game, cardInstanceId) {
-  const me = game.players.find(p => p.isMe);
-  if (!me) return game;
-  const card = me.hand.find(c => c.instanceId === cardInstanceId);
+// ─── DISCARD / CHARITY / SELL ─────────────────────────────────────────────────
+export function discardCard(game, playerId, cardInstanceId) {
+  const card = getPlayer(game, playerId)?.hand.find(c => c.instanceId === cardInstanceId);
+  if (!card) return game;
+  return addLog(discardPile(removeFromHand(game, playerId, cardInstanceId), [card]), `Discarded ${card.name}.`);
+}
+
+// Excess cards go to the lowest-level other player. If you are the lowest
+// level (or tied), you just discard.
+export function giveToCharity(game, playerId, cardInstanceId) {
+  const me = getPlayer(game, playerId);
+  const card = me?.hand.find(c => c.instanceId === cardInstanceId);
   if (!card) return game;
 
-  let next = updatePlayer(game, me.id, p => ({
-    ...p, hand: p.hand.filter(c => c.instanceId !== cardInstanceId),
-  }));
-
-  return {
-    ...next,
-    doorDiscard: card.deck === "door" ? [card, ...next.doorDiscard] : next.doorDiscard,
-    treasureDiscard: card.deck === "treasure" ? [card, ...next.treasureDiscard] : next.treasureDiscard,
-    log: [`Discarded ${card.name}.`, ...next.log],
-  };
-}
-
-// ─── GIVE CARD TO LOWEST-LEVEL PLAYER (charity) ───────────────────────────────
-export function giveToCharity(game, cardInstanceId) {
-  const me = game.players.find(p => p.isMe);
-  if (!me) return game;
-  const card = me.hand.find(c => c.instanceId === cardInstanceId);
-  if (!card) return game;
-
-  const others = game.players.filter(p => p.id !== me.id && !p.eliminated);
-  if (others.length === 0) return discardCard(game, cardInstanceId);
-
+  const others = game.players.filter(p => p.id !== playerId && !p.eliminated && !p.dead);
+  if (!others.length) return discardCard(game, playerId, cardInstanceId);
   const lowestLevel = Math.min(...others.map(p => p.level));
-  const charityTarget = others.find(p => p.level === lowestLevel);
-
-  let next = updatePlayer(game, me.id, p => ({ ...p, hand: p.hand.filter(c => c.instanceId !== cardInstanceId) }));
-  next = updatePlayer(next, charityTarget.id, p => ({ ...p, hand: [card, ...p.hand] }));
-
-  return { ...next, log: [`Gave ${card.name} to ${charityTarget.name} (lowest level).`, ...next.log] };
+  if (me.level <= lowestLevel) {
+    return addLog(discardCard(game, playerId, cardInstanceId), "You're the lowest level, so charity cards are discarded.");
+  }
+  const target = others.find(p => p.level === lowestLevel);
+  const next = updatePlayer(removeFromHand(game, playerId, cardInstanceId), target.id, p => ({ ...p, hand: [card, ...p.hand] }));
+  return addLog(next, `Gave ${card.name} to ${target.name} (lowest level).`);
 }
 
-// ─── SELL ITEMS FOR GOLD / LEVELS ─────────────────────────────────────────────
-// 1,000 gold = 1 level. Can be done multiple times. Cannot reach Level 10 by selling.
-export function sellItems(game, cardInstanceIds) {
-  const me = game.players.find(p => p.isMe);
-  if (!me || me.id !== game.activePlayerId) {
-    return { ...game, log: ["It's not your turn.", ...game.log] };
-  }
-  if (game.phase === PHASES.COMBAT || game.phase === "Run Away") {
-    return { ...game, log: ["Can't sell items during combat.", ...game.log] };
-  }
+export function canGiveCharity(game, playerId) {
+  const me = getPlayer(game, playerId);
+  const others = game.players.filter(p => p.id !== playerId && !p.eliminated && !p.dead);
+  return Boolean(me && others.length && me.level > Math.min(...others.map(p => p.level)));
+}
+
+// 1,000 gold = 1 level. Cannot reach Level 10 by selling.
+export function sellItems(game, playerId, cardInstanceIds) {
+  const err = turnError(game, playerId);
+  if (err) return addLog(game, err);
+  if (isInCombat(game)) return addLog(game, "Can't sell items during combat.");
+  const me = getPlayer(game, playerId);
 
   const soldCards = cardInstanceIds
     .map(id => me.hand.find(c => c.instanceId === id))
     .filter(c => c && c.type === "item");
-
-  if (soldCards.length === 0) {
-    return { ...game, log: ["No valid items selected to sell.", ...game.log] };
-  }
+  if (!soldCards.length) return addLog(game, "No valid items selected to sell.");
 
   const totalValue = soldCards.reduce((sum, c) => sum + (c.value || 0), 0);
-  const levelsGained = Math.floor(totalValue / 1000);
-
+  const levelsGained = Math.min(Math.floor(totalValue / 1000), 9 - me.level);
   if (levelsGained < 1) {
-    return { ...game, log: [`Only ${totalValue} gold — need at least 1,000 gold to sell for a level.`, ...game.log] };
+    return addLog(game, me.level >= 9
+      ? "Level 10 can only be reached by defeating a monster."
+      : `Only ${totalValue} gold — need at least 1,000 gold to sell for a level.`);
   }
 
   const soldIds = new Set(soldCards.map(c => c.instanceId));
-  let next = updatePlayer(game, me.id, p => ({
-    ...p,
-    level: Math.min(9, p.level + levelsGained),
-    hand: p.hand.filter(c => !soldIds.has(c.instanceId)),
+  const next = updatePlayer(discardPile(game, soldCards), playerId, p => ({
+    ...p, level: p.level + levelsGained, hand: p.hand.filter(c => !soldIds.has(c.instanceId)),
   }));
+  return addLog(next, `Sold ${soldCards.map(c => c.name).join(", ")} for ${totalValue} gold → +${levelsGained} level${levelsGained !== 1 ? "s" : ""}! (Max 9 by selling)`);
+}
 
-  return {
-    ...next,
-    treasureDiscard: [...soldCards, ...next.treasureDiscard],
-    log: [
-      `Sold ${soldCards.map(c => c.name).join(", ")} for ${totalValue} gold → +${levelsGained} level${levelsGained !== 1 ? "s" : ""}! (Max 9 by selling)`,
-      ...next.log,
-    ],
-  };
+// ─── COMBAT ───────────────────────────────────────────────────────────────────
+function endCombat(game) {
+  const monster = game.combat.monster;
+  return discardPile({
+    ...game, combat: null, lastDoorWasMonster: false,
+    tableCards: game.tableCards.filter(c => c.instanceId !== monster.instanceId),
+  }, [monster]);
 }
- 
-// ─── RESOLVE COMBAT ──────────────────────────────────────────────────────────
-export function resolveCombat(game) {
-  if (game.phase !== PHASES.COMBAT || !game.combat) return game;
-  const player = game.players.find(p => p.id === game.activePlayerId);
-  const oneShotBonus = game.combat.oneShots.reduce((sum, c) => sum + (c.bonus || 0), 0);
-  const extra = game.combat.extraBonus || 0;
-  const playerStrength = getCombatStrength(player) + oneShotBonus + extra;
-  const monsterStrength = game.combat.monster.level;
- 
-  if (playerStrength > monsterStrength) {
-    let next = updateActivePlayer(game, p => ({ ...p, level: Math.min(10, p.level + 1) }));
-    let { treasureDeck, treasureDiscard } = next;
-    const rewards = [];
-    for (let i = 0; i < (game.combat.monster.treasures || 1); i++) {
-      const pulled = draw(treasureDeck, treasureDiscard);
-      treasureDeck = pulled.deck; treasureDiscard = pulled.discard;
-      if (pulled.card) rewards.push(pulled.card);
-    }
-    next = { ...next, treasureDeck, treasureDiscard };
-    next = updateActivePlayer(next, p => ({ ...p, hand: [...rewards, ...p.hand] }));
-    const updatedPlayer = next.players.find(p => p.id === next.activePlayerId);
-    const hasWon = updatedPlayer.level >= 10 && !updatedPlayer.eliminated;
-    return {
-      ...next, phase: PHASES.CHARITY, winner: hasWon ? next.activePlayerId : null,
-      combat: null, lastDoorWasMonster: false,
-      doorDiscard: [game.combat.monster, ...next.doorDiscard],
-      tableCards: next.tableCards.filter(c => c.instanceId !== game.combat.monster.instanceId),
-      log: [
-        hasWon ? `🏆 VICTORY! You defeated ${game.combat.monster.name} and reached Level 10! YOU WIN!`
-               : `Defeated ${game.combat.monster.name}! (${playerStrength} vs ${monsterStrength}) +1 level, +${rewards.length} Treasure${rewards.length !== 1 ? "s" : ""}!`,
-        ...next.log,
-      ],
-    };
+
+export function resolveCombat(game, playerId) {
+  if (turnError(game, playerId) || game.phase !== PHASES.COMBAT || !game.combat) return game;
+  const totals = getCombatTotals(game);
+  const monster = game.combat.monster;
+  if (totals.player <= totals.monster) {
+    return addLog(game, `Still losing: ${totals.player} vs ${totals.monster}. Must EXCEED monster strength. Use a one-shot or Run Away.`);
   }
-  return { ...game, log: [`Still losing: ${playerStrength} vs ${monsterStrength}. Must EXCEED monster strength. Use a one-shot or Run Away.`, ...game.log] };
+
+  // Killing a monster is the only way to reach Level 10.
+  let next = updatePlayer(game, playerId, p => ({ ...p, level: Math.min(10, p.level + 1) }));
+  let { treasureDeck, treasureDiscard } = next;
+  const rewards = [];
+  for (let i = 0; i < (monster.treasures || 1); i++) {
+    const pulled = draw(treasureDeck, treasureDiscard);
+    treasureDeck = pulled.deck; treasureDiscard = pulled.discard;
+    if (pulled.card) rewards.push(pulled.card);
+  }
+  next = updatePlayer({ ...next, treasureDeck, treasureDiscard }, playerId, p => ({ ...p, hand: [...rewards, ...p.hand] }));
+  next = endCombat(next);
+
+  const player = getPlayer(next, playerId);
+  if (player.level >= 10) {
+    return addLog({ ...next, phase: PHASES.CHARITY, winner: playerId },
+      `🏆 ${player.name} defeated ${monster.name} and reached Level 10! ${player.name} wins!`);
+  }
+  return addLog({ ...next, phase: PHASES.CHARITY },
+    `Defeated ${monster.name}! (${totals.player} vs ${totals.monster}) +1 level, +${rewards.length} Treasure${rewards.length !== 1 ? "s" : ""}!`);
 }
- 
-// ─── RUN AWAY ─────────────────────────────────────────────────────────────────
-// Roll 5+ to escape. Others can play cards to modify the roll (handled via extraBonus in combat state).
-export function initiateRunAway(game) {
-  if (game.phase !== PHASES.COMBAT || !game.combat) return game;
+
+export function chooseRunAway(game, playerId) {
+  if (turnError(game, playerId) || game.phase !== PHASES.COMBAT) return game;
+  return addLog({ ...game, phase: PHASES.RUN_AWAY }, `${nameOf(game, playerId)} tries to run away!`);
+}
+
+// Roll 5+ to escape.
+export function initiateRunAway(game, playerId) {
+  if (turnError(game, playerId) || game.phase !== PHASES.RUN_AWAY || !game.combat) return game;
+  const monster = game.combat.monster;
   const roll = rollDie();
-  const runAwayModifier = game.combat.runAwayBonus || 0;
-  const effectiveRoll = roll + runAwayModifier;
-  const escaped = effectiveRoll >= 5;
- 
-  if (escaped) {
-    return {
-      ...game, phase: PHASES.CHARITY, combat: null, lastDoorWasMonster: false,
-      doorDiscard: [game.combat.monster, ...game.doorDiscard],
-      tableCards: game.tableCards.filter(c => c.instanceId !== game.combat.monster.instanceId),
-      log: [`🎲 Rolled ${roll}${runAwayModifier ? ` (+${runAwayModifier} modifier) = ${effectiveRoll}` : ""} — ESCAPED from ${game.combat.monster.name}!`, ...game.log],
-    };
+  const modifier = game.combat.runAwayBonus || 0;
+  const effective = roll + modifier;
+  const rollText = `🎲 Rolled ${roll}${modifier ? ` (+${modifier}) = ${effective}` : ""}`;
+
+  if (effective >= 5) {
+    return addLog({ ...endCombat(game), phase: PHASES.CHARITY }, `${rollText} — ESCAPED from ${monster.name}!`);
   }
- 
-  // Failed — apply bad stuff
-  let next = applyBadStuff(game, game.combat.monster);
-  const player = next.players.find(p => p.id === next.activePlayerId);
- 
-  if (player?.dead) {
-    // Draw 4 door + 4 treasure on death
-    let { doorDeck, doorDiscard, treasureDeck, treasureDiscard } = next;
-    const deathCards = [];
-    for (let i = 0; i < 4; i++) {
-      const d = draw(doorDeck, doorDiscard); doorDeck = d.deck; doorDiscard = d.discard; if (d.card) deathCards.push(d.card);
-      const t = draw(treasureDeck, treasureDiscard); treasureDeck = t.deck; treasureDiscard = t.discard; if (t.card) deathCards.push(t.card);
-    }
-    next = { ...next, doorDeck, doorDiscard, treasureDeck, treasureDiscard };
- 
-    const lootOrder = [...next.players]
-      .filter(p => p.id !== next.activePlayerId)
-      .sort((a, b) => {
-        if (b.level !== a.level) return b.level - a.level;
-        return rollDie() - rollDie(); // ties by die
-      })
-      .map(p => p.id);
- 
-    return {
-      ...next, phase: PHASES.LOOT_BODY, combat: null, lastDoorWasMonster: false,
-      lootBody: { deadPlayerId: next.activePlayerId, cards: deathCards, lootOrder, lootIndex: 0 },
-      doorDiscard: [game.combat.monster, ...next.doorDiscard],
-      tableCards: next.tableCards.filter(c => c.instanceId !== game.combat.monster.instanceId),
-      log: [
-        `💀 Rolled ${roll}${runAwayModifier ? ` (+${runAwayModifier}) = ${effectiveRoll}` : ""} — DEAD! Bad Stuff: ${game.combat.monster.badStuff}`,
-        `Drew 4 Door + 4 Treasure cards. Other players loot the body (highest level first)!`,
-        ...next.log,
-      ],
-    };
+
+  if ((monster.badStuff || "").toLowerCase().includes("you die")) {
+    const next = addLog(endCombat(game),
+      `💀 ${rollText} — ${nameOf(game, playerId)} was killed by ${monster.name}! Others loot the body (highest level first).`);
+    return killPlayer(next, playerId);
   }
- 
-  return {
-    ...next, phase: PHASES.CHARITY, combat: null, lastDoorWasMonster: false,
-    doorDiscard: [game.combat.monster, ...next.doorDiscard],
-    tableCards: next.tableCards.filter(c => c.instanceId !== game.combat.monster.instanceId),
-    log: [`🎲 Rolled ${roll}${runAwayModifier ? ` (+${runAwayModifier}) = ${effectiveRoll}` : ""} — FAILED to escape! Bad Stuff: ${game.combat.monster.badStuff}`, ...next.log],
-  };
+
+  const res = applyBadStuff(game, playerId, monster);
+  return addLog({ ...endCombat(res.game), phase: PHASES.CHARITY },
+    `${rollText} — FAILED to escape! Bad Stuff: ${monster.badStuff}${res.lost.length ? lostSuffix(res.lost) : ""}`);
 }
- 
-function applyBadStuff(game, monster) {
-  const bs = monster.badStuff || "";
-  let next = game;
-  if (bs.includes("die") || bs.includes("You die")) {
-    next = updateActivePlayer(next, p => ({
-      ...p, dead: true, eliminated: true,
-      equipped: { headgear: null, armor: null, footgear: null, hand1: null, hand2: null, other: [] },
-      inPlay: [], classCard: null, race: null, hand: [],
-    }));
-    return next;
-  }
-  if (bs.includes("Lose 3")) return updateActivePlayer(next, p => ({ ...p, level: Math.max(1, p.level - 3) }));
-  if (bs.includes("Lose 2")) return updateActivePlayer(next, p => ({ ...p, level: Math.max(1, p.level - 2) }));
-  if (bs.includes("Lose 1") || bs.includes("Lose a level")) return updateActivePlayer(next, p => ({ ...p, level: Math.max(1, p.level - 1) }));
-  if (bs.includes("footgear")) return updateActivePlayer(next, p => ({ ...p, equipped: { ...p.equipped, footgear: null } }));
-  if (bs.includes("headgear")) return updateActivePlayer(next, p => ({ ...p, equipped: { ...p.equipped, headgear: null } }));
-  if (bs.includes("armor")) return updateActivePlayer(next, p => ({ ...p, equipped: { ...p.equipped, armor: null } }));
-  if (bs.includes("class card")) return updateActivePlayer(next, p => ({ ...p, classCard: null }));
-  if (bs.includes("race card")) return updateActivePlayer(next, p => ({ ...p, race: null }));
-  if (bs.includes("hand weapons")) return updateActivePlayer(next, p => ({ ...p, equipped: { ...p.equipped, hand1: null, hand2: null } }));
-  if (bs.includes("hand weapon")) return updateActivePlayer(next, p => ({ ...p, equipped: { ...p.equipped, hand1: null } }));
-  if (bs.includes("cards from your hand")) return updateActivePlayer(next, p => ({ ...p, hand: p.hand.slice(2) }));
-  return next;
+
+// ─── END OF TURN ──────────────────────────────────────────────────────────────
+export function handLimitFor(player) {
+  return player?.race?.name === "Gnome" ? 6 : 5;
 }
- 
-// ─── LOOT THE BODY ───────────────────────────────────────────────────────────
-export function lootBodyNext(game) {
-  if (game.phase !== PHASES.LOOT_BODY || !game.lootBody) return game;
-  const { cards, lootOrder, lootIndex } = game.lootBody;
-  if (cards.length === 0 || lootIndex >= lootOrder.length) return finishLooting(game);
- 
-  const takerId = lootOrder[lootIndex];
-  const taker = game.players.find(p => p.id === takerId);
-  const takenCard = cards[0];
-  const remainingCards = cards.slice(1);
-  let next = updatePlayer(game, takerId, p => ({ ...p, hand: [takenCard, ...p.hand] }));
-  const newIndex = lootIndex + 1;
- 
-  if (remainingCards.length === 0 || newIndex >= lootOrder.length) {
-    return finishLooting({ ...next, lootBody: { ...game.lootBody, cards: remainingCards, lootIndex: newIndex } });
+
+export function finishCharity(game, playerId) {
+  if (turnError(game, playerId) || game.phase !== PHASES.CHARITY) return game;
+  const active = getPlayer(game, playerId);
+  const limit = handLimitFor(active);
+  if (active.hand.length > limit) {
+    return addLog(game, `Hand limit is ${limit}! You have ${active.hand.length} cards — discard or give away ${active.hand.length - limit} card(s) before ending your turn.`);
   }
-  const nextTaker = game.players.find(p => p.id === lootOrder[newIndex]);
-  return {
-    ...next, lootBody: { ...game.lootBody, cards: remainingCards, lootIndex: newIndex },
-    log: [`${taker?.name} looted a card. Next: ${nextTaker?.name}.`, ...next.log],
-  };
+  return advanceTurn(game);
 }
- 
-function finishLooting(game) {
-  const { cards } = game.lootBody || {};
-  let next = { ...game, lootBody: null };
-  if (cards?.length) {
-    next = { ...next,
-      doorDiscard: [...cards.filter(c => c.deck === "door"), ...next.doorDiscard],
-      treasureDiscard: [...cards.filter(c => c.deck === "treasure"), ...next.treasureDiscard],
-    };
+
+// Bots have no AI yet: their turn can be skipped, but never mid-combat or
+// while a body is being looted.
+export function skipBotTurn(game) {
+  const active = getPlayer(game, game.activePlayerId);
+  if (!active?.isBot || game.winner) return game;
+  if (isInCombat(game) || game.phase === PHASES.LOOT_BODY || game.phase === PHASES.ROLL_FOR_ORDER) {
+    return addLog(game, "Can't skip a turn in the middle of combat or looting.");
   }
-  const idx = next.turnOrder.findIndex(t => t.playerId === next.activePlayerId);
-  const nextEntry = next.turnOrder[(idx + 1) % next.turnOrder.length];
-  return {
-    ...next, activePlayerId: nextEntry.playerId, phase: PHASES.KICK_OPEN_DOOR, lastDoorWasMonster: false,
-    log: [`Body looted. ${nextEntry.name}'s turn!`, ...next.log],
-  };
-}
- 
-// ─── CHARITY / END TURN ──────────────────────────────────────────────────────
-export function finishCharity(game) {
-  if (game.phase !== PHASES.CHARITY) return game;
-  if (game.winner) return game;
- 
-  const active = game.players.find(p => p.id === game.activePlayerId);
-  const handLimit = active?.race?.name === "Gnome" ? 6 : 5;
- 
-  // Must discard or give away excess cards before ending turn
-  if (active && active.hand.length > handLimit) {
-    return {
-      ...game,
-      log: [
-        `Hand limit is ${handLimit}! You have ${active.hand.length} cards — discard or give away ${active.hand.length - handLimit} card(s) before ending your turn.`,
-        ...game.log,
-      ],
-    };
-  }
- 
-  const idx = game.turnOrder.findIndex(t => t.playerId === game.activePlayerId);
-  const nextEntry = game.turnOrder[(idx + 1) % game.turnOrder.length] || game.turnOrder[0];
-  return {
-    ...game,
-    activePlayerId: nextEntry.playerId,
-    phase: PHASES.KICK_OPEN_DOOR,
-    lastDoorWasMonster: false,
-    log: [`${nextEntry.name}'s turn — equip items before kicking the door!`, ...game.log],
-  };
+  return advanceTurn(game, `${active.name}'s bot turn was skipped.`);
 }
